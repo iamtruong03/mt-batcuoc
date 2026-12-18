@@ -136,6 +136,7 @@ async function attach(newApi) {
         ? 'Zalo Web đang được mở ở nơi khác nên phiên này bị ngắt. Đóng Zalo Web rồi bấm Kết nối lại.'
         : `Kết nối đã đóng (mã ${code}).`;
     setStatus({ state: 'disconnected', message: why });
+    tgSend(`⚠️ Mất kết nối Zalo. ${why}`);
   });
   api.listener.on('error', (e) => console.error('Lỗi listener:', errText(e)));
   api.listener.on('message', (m) => {
@@ -195,6 +196,7 @@ function updateRide(id, patch) {
   Object.assign(ride, patch);
   saveRidesSoon();
   broadcast({ type: 'ride', ride });
+  tgSyncRide(ride);
 }
 
 async function sendReply(ride, src, how) {
@@ -246,10 +248,30 @@ function onMessage(m) {
   for (const old of rides.splice(MAX_RIDES)) pending.delete(old.id);
   saveRidesSoon();
   broadcast({ type: 'ride', ride, isNew: true });
+  tgNotifyRide(ride);
 
   const src = { threadId: m.threadId, data: m.data };
   if (settings.autoMode) setTimeout(() => sendReply(ride, src, 'Đã tự động nhận'), settings.delayMs);
   else pending.set(ride.id, src);
+}
+
+/** Nhận một cuốc đang chờ (dùng chung cho trang web và nút bấm Telegram). */
+async function acceptRide(id) {
+  const ride = rides.find((r) => r.id === id);
+  const src = pending.get(id);
+  if (!ride || !src || ride.status !== 'pending') return { ok: false, text: 'Cuốc này không còn chờ nhận.' };
+  pending.delete(id);
+  updateRide(id, { status: 'sending', statusText: 'Đang gửi…' });
+  await sendReply(ride, src, 'Đã nhận');
+  return { ok: ride.status === 'accepted', text: ride.statusText };
+}
+
+function skipRide(id) {
+  const ride = rides.find((r) => r.id === id);
+  if (!ride || ride.status !== 'pending') return { ok: false, text: 'Cuốc này không còn chờ nhận.' };
+  pending.delete(id);
+  updateRide(id, { status: 'skipped', statusText: 'Đã bỏ qua' });
+  return { ok: true, text: 'Đã bỏ qua' };
 }
 
 async function loginSaved() {
@@ -312,6 +334,164 @@ function logout() {
   pending.clear();
   fs.rmSync(path.join(DATA_DIR, 'credentials.json'), { force: true });
   setStatus({ state: 'logged_out', qr: null, account: null, message: '' });
+}
+
+// ---------------------------------------------------------------- TELEGRAM
+// Báo cuốc mới qua bot Telegram, kèm nút Nhận/Bỏ qua. Mã bot là bí mật: chỉ lưu ở
+// data/telegram.json, không bao giờ gửi về trình duyệt hay ghi ra log.
+let tg = { token: '', chatId: null, botName: '', ...readJson('telegram.json', {}) };
+let tgPairCode = null;
+let tgAbort = null;
+let tgOffset = 0;
+const tgMessages = new Map(); // rideId -> message_id của tin báo trên Telegram
+
+function tgPublic() {
+  return {
+    configured: !!tg.token,
+    linked: !!tg.chatId,
+    botName: tg.botName,
+    pairCode: tg.token && !tg.chatId ? tgPairCode : null,
+  };
+}
+
+function tgChanged() {
+  broadcast({ type: 'telegram', telegram: tgPublic() });
+}
+
+async function tgCall(method, body, { token = tg.token, signal } = {}) {
+  let res;
+  try {
+    res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+      signal: signal || AbortSignal.timeout(15_000),
+    });
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e;
+    throw new Error('Không kết nối được tới Telegram.'); // không lặp lại lỗi gốc vì có thể chứa mã bot
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!data.ok) throw new Error(data.description || `Telegram trả về lỗi ${res.status}`);
+  return data.result;
+}
+
+/** Gửi một dòng thông báo tới chat đã liên kết; lỗi chỉ ghi log, không làm hỏng luồng chính. */
+function tgSend(text, extra) {
+  if (!tg.token || !tg.chatId) return Promise.resolve(null);
+  return tgCall('sendMessage', { chat_id: tg.chatId, text, ...extra }).catch((e) => {
+    console.error('Telegram:', errText(e));
+    return null;
+  });
+}
+
+function tgRideText(ride) {
+  const head = `🚕 Cuốc mới • ${ride.group}${ride.scheduled ? ' • hẹn giờ' : ''}`;
+  const body = `${ride.sender ? ride.sender + ': ' : ''}${ride.text}`.slice(0, 3500);
+  return `${head}\n\n${body}\n\n— ${ride.statusText}`;
+}
+
+function tgRideButtons(ride) {
+  if (ride.status !== 'pending') return { inline_keyboard: [] };
+  return {
+    inline_keyboard: [[
+      { text: '✅ NHẬN CUỐC', callback_data: `a:${ride.id}` },
+      { text: 'Bỏ qua', callback_data: `s:${ride.id}` },
+    ]],
+  };
+}
+
+async function tgNotifyRide(ride) {
+  const sent = await tgSend(tgRideText(ride), { reply_markup: tgRideButtons(ride) });
+  if (!sent) return;
+  tgMessages.set(ride.id, sent.message_id);
+  if (tgMessages.size > MAX_RIDES) tgMessages.delete(tgMessages.keys().next().value);
+  // Trạng thái có thể đã đổi trong lúc tin đang gửi (tự động nhận rất nhanh).
+  const now = rides.find((r) => r.id === ride.id);
+  if (now && tgRideText(now) !== tgRideText(ride)) tgSyncRide(now);
+}
+
+function tgSyncRide(ride) {
+  const messageId = tgMessages.get(ride.id);
+  if (!messageId || !tg.token || !tg.chatId) return;
+  tgCall('editMessageText', {
+    chat_id: tg.chatId,
+    message_id: messageId,
+    text: tgRideText(ride),
+    reply_markup: tgRideButtons(ride),
+  }).catch((e) => {
+    if (!/not modified/i.test(errText(e))) console.error('Telegram:', errText(e));
+  });
+}
+
+async function tgHandle(update) {
+  const msg = update.message;
+  if (msg?.text) {
+    const text = msg.text.trim();
+    const reply = (t) => tgCall('sendMessage', { chat_id: msg.chat.id, text: t }).catch(() => {});
+    if (!tg.chatId) {
+      if (msg.chat.type === 'private' && tgPairCode && text === tgPairCode) {
+        tg.chatId = msg.chat.id;
+        tgPairCode = null;
+        writeJson('telegram.json', tg);
+        tgChanged();
+        await reply('✅ Đã liên kết. Từ giờ cuốc mới sẽ được báo vào đây.');
+      } else {
+        await reply('Hãy gửi mã ghép nối 6 số đang hiện trên bảng điều khiển (tab Telegram).');
+      }
+    } else if (msg.chat.id === tg.chatId) {
+      const waiting = rides.filter((r) => r.status === 'pending').length;
+      await reply(
+        `Zalo: ${status.state === 'connected' ? 'đã kết nối' : 'CHƯA kết nối'}\n` +
+        `Bắt cuốc: ${settings.enabled ? 'đang bật' : 'đang tắt'} (${settings.autoMode ? 'tự động nhận' : 'nhận một chạm'})\n` +
+        `Cuốc đang chờ: ${waiting}`
+      );
+    }
+    return;
+  }
+
+  const cq = update.callback_query;
+  if (!cq) return;
+  const answer = (text) => tgCall('answerCallbackQuery', { callback_query_id: cq.id, text }).catch(() => {});
+  // Chỉ chat đã liên kết mới được bấm nút.
+  if (!tg.chatId || cq.message?.chat?.id !== tg.chatId) return answer('Không có quyền.');
+  const [action, id] = String(cq.data || '').split(':');
+  if (action === 'a') return answer((await acceptRide(id)).text.slice(0, 190));
+  if (action === 's') return answer(skipRide(id).text);
+  return answer('Không hiểu lệnh.');
+}
+
+function tgStop() {
+  tgAbort?.abort();
+  tgAbort = null;
+}
+
+function tgStart() {
+  tgStop();
+  if (!tg.token) return;
+  if (!tg.chatId && !tgPairCode) tgPairCode = String(crypto.randomInt(100000, 1000000));
+  const ctl = (tgAbort = new AbortController());
+  const token = tg.token;
+  (async () => {
+    while (!ctl.signal.aborted) {
+      try {
+        const updates = await tgCall(
+          'getUpdates',
+          { offset: tgOffset, timeout: 25, allowed_updates: ['message', 'callback_query'] },
+          { token, signal: AbortSignal.any([ctl.signal, AbortSignal.timeout(40_000)]) }
+        );
+        for (const u of updates) {
+          tgOffset = u.update_id + 1;
+          if (ctl.signal.aborted) return;
+          await tgHandle(u).catch((e) => console.error('Telegram:', errText(e)));
+        }
+      } catch (e) {
+        if (ctl.signal.aborted) return;
+        if (e?.name !== 'TimeoutError') console.error('Telegram:', errText(e));
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+    }
+  })();
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -380,7 +560,7 @@ app.post('/api/logout', (req, res) => {
 
 app.use('/api', (req, res, next) => (isAuthed(req) ? next() : res.status(401).json({ error: 'Chưa đăng nhập.' })));
 
-app.get('/api/state', (req, res) => res.json({ status, settings, groups, rides }));
+app.get('/api/state', (req, res) => res.json({ status, settings, groups, rides, telegram: tgPublic() }));
 
 const BOOL_KEYS = ['enabled', 'autoMode', 'quote', 'newGroupsEnabled'];
 const RULE_KEYS = ['accept', 'scheduled', 'exclude'];
@@ -434,20 +614,14 @@ app.post('/api/groups/refresh', async (req, res) => {
 });
 
 app.post('/api/rides/:id/accept', async (req, res) => {
-  const ride = rides.find((r) => r.id === req.params.id);
-  const src = pending.get(req.params.id);
-  if (!ride || !src || ride.status !== 'pending') return res.status(409).json({ error: 'Cuốc này không còn chờ nhận.' });
-  pending.delete(ride.id);
-  updateRide(ride.id, { status: 'sending', statusText: 'Đang gửi…' });
-  await sendReply(ride, src, 'Đã nhận');
-  res.json({ ok: ride.status === 'accepted', statusText: ride.statusText });
+  const r = await acceptRide(req.params.id);
+  if (!r.ok && r.text === 'Cuốc này không còn chờ nhận.') return res.status(409).json({ error: r.text });
+  res.json({ ok: r.ok, statusText: r.text });
 });
 
 app.post('/api/rides/:id/skip', (req, res) => {
-  const ride = rides.find((r) => r.id === req.params.id);
-  if (!ride || ride.status !== 'pending') return res.status(409).json({ error: 'Cuốc này không còn chờ nhận.' });
-  pending.delete(ride.id);
-  updateRide(ride.id, { status: 'skipped', statusText: 'Đã bỏ qua' });
+  const r = skipRide(req.params.id);
+  if (!r.ok) return res.status(409).json({ error: r.text });
   res.json({ ok: true });
 });
 
@@ -457,6 +631,45 @@ app.delete('/api/rides', (req, res) => {
   saveRidesSoon();
   broadcast({ type: 'rides', rides });
   res.json({ ok: true });
+});
+
+app.put('/api/telegram', async (req, res) => {
+  const token = String(req.body?.token ?? '').trim();
+  if (!/^\d{5,}:[\w-]{30,}$/.test(token)) return res.status(400).json({ error: 'Mã bot không đúng dạng. Hãy dán nguyên mã BotFather gửi cho bạn.' });
+  let me;
+  try {
+    me = await tgCall('getMe', {}, { token });
+  } catch (e) {
+    return res.status(400).json({ error: `Telegram không chấp nhận mã bot này: ${errText(e)}` });
+  }
+  tg = { token, chatId: null, botName: me.username || '' };
+  tgPairCode = null;
+  tgOffset = 0;
+  tgMessages.clear();
+  writeJson('telegram.json', tg);
+  tgStart();
+  tgChanged();
+  res.json({ ok: true });
+});
+
+app.delete('/api/telegram', (req, res) => {
+  tgStop();
+  tg = { token: '', chatId: null, botName: '' };
+  tgPairCode = null;
+  tgMessages.clear();
+  fs.rmSync(path.join(DATA_DIR, 'telegram.json'), { force: true });
+  tgChanged();
+  res.json({ ok: true });
+});
+
+app.post('/api/telegram/test', async (req, res) => {
+  if (!tg.token || !tg.chatId) return res.status(409).json({ error: 'Chưa liên kết Telegram.' });
+  try {
+    await tgCall('sendMessage', { chat_id: tg.chatId, text: '🔔 Tin thử từ MT BắtCuốc. Thông báo đang hoạt động.' });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(502).json({ error: `Gửi thử thất bại: ${errText(e)}` });
+  }
 });
 
 app.post('/api/zalo/login', (req, res) => {
@@ -492,17 +705,19 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: 'state', status, settings, groups, rides })));
+  wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: 'state', status, settings, groups, rides, telegram: tgPublic() })));
 });
 
 server.listen(PORT, HOST, () => {
   console.log(`MT BắtCuốc đang chạy tại http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   loginSaved();
+  tgStart();
 });
 
 function shutdown() {
   if (ridesTimer) writeJson('rides.json', rides);
   detach();
+  tgStop();
   process.exit(0);
 }
 process.on('SIGINT', shutdown);

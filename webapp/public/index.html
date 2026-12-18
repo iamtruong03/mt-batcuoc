@@ -36,6 +36,7 @@
       <button type="button" data-tab="keywords">Từ khóa</button>
       <button type="button" data-tab="groups">Nhóm</button>
       <button type="button" data-tab="zalo">Zalo</button>
+      <button type="button" data-tab="telegram">Telegram</button>
     </nav>
   </header>
 
@@ -119,6 +120,36 @@
           <li>Zalo trên điện thoại và máy tính (Zalo PC) vẫn dùng song song được.</li>
           <li>Đây là kết nối không chính thức; Zalo có thể hạn chế hoặc khóa tài khoản dùng công cụ tự động.</li>
         </ul>
+      </div>
+    </section>
+    <!-- TELEGRAM -->
+    <section id="tab-telegram" hidden>
+      <div class="card">
+        <h2>Thông báo qua Telegram</h2>
+        <p id="tg-text"></p>
+
+        <div id="tg-setup">
+          <ol class="muted">
+            <li>Mở Telegram, tìm <b>@BotFather</b>, gửi <code>/newbot</code> và làm theo hướng dẫn để tạo bot.</li>
+            <li>BotFather sẽ gửi một mã dạng <code>123456789:AA…</code>. Dán mã đó vào ô dưới đây.</li>
+          </ol>
+          <label for="tg-token">Mã bot</label>
+          <input id="tg-token" type="password" autocomplete="off" placeholder="123456789:AA…">
+          <div class="row">
+            <button id="tg-save" class="btn" type="button">Lưu mã bot</button>
+          </div>
+        </div>
+
+        <div id="tg-pair" hidden>
+          <p>Mở bot <a id="tg-link" target="_blank" rel="noopener noreferrer"></a> trên Telegram, bấm <b>Start</b> rồi gửi cho bot mã ghép nối này:</p>
+          <p id="tg-code" class="code"></p>
+        </div>
+
+        <div class="row wrap-row">
+          <button id="tg-test" class="btn" type="button" hidden>Gửi tin thử</button>
+          <button id="tg-remove" class="btn ghost danger" type="button" hidden>Gỡ Telegram</button>
+        </div>
+        <p id="tg-note" class="muted"></p>
       </div>
     </section>
   </main>

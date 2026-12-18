@@ -118,6 +118,10 @@ textarea:focus, input:focus { outline: none; border-color: var(--green); box-sha
   .two { grid-template-columns: 1fr; }
 }
 
+/* Telegram */
+.code { font-size: 2rem; font-weight: 800; letter-spacing: .25em; color: var(--green-dark); margin: 6px 0 14px; }
+ol.muted { padding-left: 20px; }
+
 /* Logo */
 .logo { width: 34px; height: 34px; display: block; flex: none; }
 .logo.big { width: 64px; height: 64px; margin-bottom: 12px; }

@@ -2,7 +2,7 @@
   'use strict';
 
   var $ = function (id) { return document.getElementById(id); };
-  var state = { status: null, settings: null, groups: {}, rides: [] };
+  var state = { status: null, settings: null, groups: {}, rides: [], telegram: null };
   var ws = null;
   var keywordsDirty = false;
   var KEYWORD_FIELDS = ['accept', 'scheduled', 'exclude', 'replyText', 'scheduledReplyText', 'delayMs'];
@@ -89,8 +89,10 @@
     switch (msg.type) {
       case 'state':
         state.status = msg.status; state.settings = msg.settings; state.groups = msg.groups; state.rides = msg.rides;
-        renderStatus(); renderSettings(true); renderGroups(); renderRides();
+        state.telegram = msg.telegram;
+        renderStatus(); renderSettings(true); renderGroups(); renderRides(); renderTelegram();
         break;
+      case 'telegram': state.telegram = msg.telegram; renderTelegram(); break;
       case 'status': state.status = msg.status; renderStatus(); break;
       case 'settings': state.settings = msg.settings; renderSettings(false); break;
       case 'groups': state.groups = msg.groups; renderGroups(); break;
@@ -334,12 +336,52 @@
     }
   }
 
+  // ------------------------------------------------------------ Telegram
+  function renderTelegram() {
+    var t = state.telegram || {};
+    var text = 'Chưa cài đặt. Cuốc mới sẽ được báo vào Telegram của bạn kể cả khi đã đóng trang này.';
+    if (t.configured && !t.linked) text = 'Đã lưu mã bot. Còn một bước: ghép nối với tài khoản Telegram của bạn.';
+    if (t.linked) text = 'Đang hoạt động — cuốc mới được báo qua bot @' + t.botName + '.';
+    $('tg-text').textContent = text;
+    $('tg-setup').hidden = !!t.configured;
+    $('tg-pair').hidden = !(t.configured && !t.linked);
+    if (t.configured && !t.linked) {
+      $('tg-link').textContent = '@' + t.botName;
+      $('tg-link').href = 'https://t.me/' + encodeURIComponent(t.botName);
+      $('tg-code').textContent = t.pairCode || '';
+    }
+    $('tg-test').hidden = !t.linked;
+    $('tg-remove').hidden = !t.configured;
+  }
+
+  $('tg-save').addEventListener('click', function () {
+    var btn = this;
+    btn.disabled = true;
+    $('tg-note').textContent = 'Đang kiểm tra mã bot…';
+    api('PUT', '/api/telegram', { token: $('tg-token').value }).then(function () {
+      $('tg-token').value = '';
+      $('tg-note').textContent = '';
+    }, function (e) { $('tg-note').textContent = e.message; }).then(function () { btn.disabled = false; });
+  });
+
+  $('tg-test').addEventListener('click', function () {
+    api('POST', '/api/telegram/test').then(
+      function () { $('tg-note').textContent = 'Đã gửi tin thử, hãy xem Telegram.'; },
+      function (e) { $('tg-note').textContent = e.message; }
+    );
+  });
+
+  $('tg-remove').addEventListener('click', function () {
+    if (!confirm('Gỡ Telegram khỏi hệ thống? Mã bot sẽ bị xóa khỏi máy chủ.')) return;
+    api('DELETE', '/api/telegram').then(function () { $('tg-note').textContent = ''; }, fail);
+  });
+
   // ------------------------------------------------------------ tab
   $('tabs').addEventListener('click', function (ev) {
     var btn = ev.target.closest('button[data-tab]');
     if (!btn) return;
     Array.prototype.forEach.call($('tabs').children, function (b) { b.classList.toggle('active', b === btn); });
-    ['rides', 'keywords', 'groups', 'zalo'].forEach(function (t) { $('tab-' + t).hidden = t !== btn.dataset.tab; });
+    ['rides', 'keywords', 'groups', 'zalo', 'telegram'].forEach(function (t) { $('tab-' + t).hidden = t !== btn.dataset.tab; });
   });
 
   // ------------------------------------------------------------ khởi động
