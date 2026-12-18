@@ -6,6 +6,8 @@
   <meta name="robots" content="noindex">
   <title>MT BắtCuốc – Bảng điều khiển</title>
   <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#0b6e4f">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -48,9 +50,11 @@
       <div class="card switches">
         <label class="switch"><input type="checkbox" id="enabled"><span><b>Bật bắt cuốc</b><small>Quét tin nhắn mới trong các nhóm đã bật</small></span></label>
         <label class="switch"><input type="checkbox" id="autoMode"><span><b>Tự động nhận</b><small>Trả lời ngay khi tin khớp từ khóa, không cần bấm</small></span></label>
+        <label class="switch"><input type="checkbox" id="push"><span><b>Thông báo đẩy</b><small id="push-note">Báo cuốc mới trên thiết bị này kể cả khi đã đóng trang</small></span></label>
         <label class="switch"><input type="checkbox" id="sound"><span><b>Chuông báo</b><small>Kêu khi có cuốc mới (chỉ trên trình duyệt này)</small></span></label>
         <label class="switch"><input type="checkbox" id="voice"><span><b>Đọc cuốc bằng giọng nói</b><small>Cần trình duyệt có giọng tiếng Việt</small></span></label>
       </div>
+      <p id="push-test-row" hidden><button id="push-test" class="btn ghost small" type="button">Gửi thông báo thử</button></p>
       <div class="row">
         <h2>Cuốc đã bắt</h2>
         <button id="clear-rides" class="btn ghost small push" type="button">Xóa lịch sử</button>

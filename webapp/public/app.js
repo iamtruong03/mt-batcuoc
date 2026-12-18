@@ -49,6 +49,7 @@
     $('login-view').hidden = true;
     $('app-view').hidden = false;
     connect();
+    initPush();
   }
 
   $('login-form').addEventListener('submit', function (ev) {
@@ -335,6 +336,79 @@
       window.speechSynthesis.speak(u);
     }
   }
+
+  // ------------------------------------------------------------ thông báo đẩy (theo từng trình duyệt)
+  var PUSH_HINT = 'Báo cuốc mới trên thiết bị này kể cả khi đã đóng trang';
+  var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext;
+  var swReady = null;
+
+  function pushNote(text) { $('push-note').textContent = text || PUSH_HINT; }
+
+  function keyBytes(base64url) {
+    var b64 = (base64url + '='.repeat((4 - base64url.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/');
+    var raw = atob(b64);
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+
+  function setPushUi(on) {
+    $('push').checked = on;
+    $('push-test-row').hidden = !on;
+  }
+
+  function initPush() {
+    if (!pushSupported) {
+      $('push').disabled = true;
+      pushNote(window.isSecureContext
+        ? 'Trình duyệt này không hỗ trợ thông báo đẩy. Trên iPhone: thêm trang vào Màn hình chính rồi mở từ đó.'
+        : 'Cần mở trang qua HTTPS (hoặc localhost) mới bật được thông báo đẩy.');
+      return;
+    }
+    if (swReady) return;
+    swReady = navigator.serviceWorker.register('/sw.js').then(function () { return navigator.serviceWorker.ready; });
+    swReady.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (sub) {
+      setPushUi(!!sub);
+      // Đăng ký lại với máy chủ phòng khi máy chủ đã mất danh sách.
+      if (sub) api('POST', '/api/push/subscribe', { subscription: sub.toJSON() }).catch(function () {});
+    }).catch(function (e) { swReady = null; pushNote('Không khởi tạo được thông báo đẩy: ' + e.message); });
+  }
+
+  function enablePush() {
+    return Notification.requestPermission().then(function (perm) {
+      if (perm !== 'granted') throw new Error('Bạn chưa cho phép thông báo. Hãy bật lại trong cài đặt trang của trình duyệt.');
+      return Promise.all([swReady, api('GET', '/api/push/key')]);
+    }).then(function (r) {
+      return r[0].pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(r[1].publicKey) });
+    }).then(function (sub) {
+      return api('POST', '/api/push/subscribe', { subscription: sub.toJSON() });
+    });
+  }
+
+  function disablePush() {
+    return swReady.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (sub) {
+      if (!sub) return;
+      return api('POST', '/api/push/unsubscribe', { endpoint: sub.endpoint }).catch(function () {}).then(function () { return sub.unsubscribe(); });
+    });
+  }
+
+  $('push').addEventListener('change', function () {
+    var want = this.checked;
+    var box = this;
+    box.disabled = true;
+    pushNote(want ? 'Đang bật…' : 'Đang tắt…');
+    (want ? enablePush() : disablePush()).then(function () {
+      setPushUi(want);
+      pushNote();
+    }, function (e) {
+      setPushUi(!want);
+      pushNote(e.message);
+    }).then(function () { box.disabled = false; });
+  });
+
+  $('push-test').addEventListener('click', function () {
+    api('POST', '/api/push/test').then(function () { pushNote('Đã gửi thông báo thử.'); }, function (e) { pushNote(e.message); });
+  });
 
   // ------------------------------------------------------------ Telegram
   function renderTelegram() {

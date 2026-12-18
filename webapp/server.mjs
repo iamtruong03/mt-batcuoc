@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { WebSocketServer } from 'ws';
+import * as webpush from 'web-push';
 import { Zalo, ThreadType, LoginQRCallbackEventType, CloseReason } from 'zca-js';
 
 const require = createRequire(import.meta.url);
@@ -137,6 +138,7 @@ async function attach(newApi) {
         : `Kết nối đã đóng (mã ${code}).`;
     setStatus({ state: 'disconnected', message: why });
     tgSend(`⚠️ Mất kết nối Zalo. ${why}`);
+    pushSend({ id: 'zalo-status', title: 'Mất kết nối Zalo', body: why });
   });
   api.listener.on('error', (e) => console.error('Lỗi listener:', errText(e)));
   api.listener.on('message', (m) => {
@@ -249,6 +251,12 @@ function onMessage(m) {
   saveRidesSoon();
   broadcast({ type: 'ride', ride, isNew: true });
   tgNotifyRide(ride);
+  pushSend({
+    id: ride.id,
+    title: `${settings.autoMode ? 'Cuốc mới (tự động nhận)' : 'Cuốc mới'} • ${ride.group}`,
+    body: `${ride.sender ? ride.sender + ': ' : ''}${ride.text}`.slice(0, 300),
+    pending: ride.status === 'pending',
+  });
 
   const src = { threadId: m.threadId, data: m.data };
   if (settings.autoMode) setTimeout(() => sendReply(ride, src, 'Đã tự động nhận'), settings.delayMs);
@@ -494,6 +502,51 @@ function tgStart() {
   })();
 }
 
+// ---------------------------------------------------------------- THÔNG BÁO ĐẨY (WEB PUSH)
+// Trình duyệt đăng ký nhận thông báo; máy chủ đẩy tin qua dịch vụ đẩy của trình duyệt
+// (Chrome/Edge: FCM, Firefox: Mozilla, Safari: Apple) nên tới được cả khi đã đóng trang.
+const MAX_PUSH_SUBS = 20;
+let vapid = readJson('vapid.json', null);
+if (!vapid?.publicKey || !vapid?.privateKey) {
+  vapid = webpush.generateVAPIDKeys();
+  writeJson('vapid.json', vapid);
+}
+// Apple yêu cầu VAPID_SUBJECT là địa chỉ liên hệ thật (mailto: hoặc https://) khi dùng trên iPhone.
+webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@mt-batcuoc.invalid', vapid.publicKey, vapid.privateKey);
+
+/** @type {{endpoint: string, keys: {p256dh: string, auth: string}}[]} */
+let pushSubs = readJson('push.json', []);
+
+function pushRemove(endpoint) {
+  const before = pushSubs.length;
+  pushSubs = pushSubs.filter((s) => s.endpoint !== endpoint);
+  if (pushSubs.length !== before) writeJson('push.json', pushSubs);
+}
+
+async function pushOne(sub, payload) {
+  const opts = { TTL: 120, urgency: 'high', timeout: 10_000 };
+  try {
+    await webpush.sendNotification(sub, payload, opts);
+  } catch (e) {
+    if (e?.statusCode === 404 || e?.statusCode === 410) {
+      pushRemove(sub.endpoint); // trình duyệt đã hủy đăng ký
+      return false;
+    }
+    if (e?.statusCode) throw e;
+    await webpush.sendNotification(sub, payload, opts); // lỗi mạng: thử lại một lần
+  }
+  return true;
+}
+
+/** Đẩy tới mọi trình duyệt đã đăng ký; trả về số lượt gửi thành công. */
+async function pushSend(data) {
+  if (!pushSubs.length) return 0;
+  const payload = JSON.stringify(data);
+  const results = await Promise.allSettled(pushSubs.map((sub) => pushOne(sub, payload)));
+  for (const r of results) if (r.status === 'rejected') console.error('Thông báo đẩy:', r.reason?.statusCode || errText(r.reason));
+  return results.filter((r) => r.status === 'fulfilled' && r.value).length;
+}
+
 // ---------------------------------------------------------------- HTTP
 const app = express();
 if (TRUST_PROXY) app.set('trust proxy', 1);
@@ -631,6 +684,34 @@ app.delete('/api/rides', (req, res) => {
   saveRidesSoon();
   broadcast({ type: 'rides', rides });
   res.json({ ok: true });
+});
+
+app.get('/api/push/key', (req, res) => res.json({ publicKey: vapid.publicKey }));
+
+app.post('/api/push/subscribe', (req, res) => {
+  const sub = req.body?.subscription;
+  const ok =
+    typeof sub?.endpoint === 'string' && sub.endpoint.length <= 1000 && /^https:\/\//.test(sub.endpoint) &&
+    typeof sub.keys?.p256dh === 'string' && sub.keys.p256dh.length <= 200 &&
+    typeof sub.keys?.auth === 'string' && sub.keys.auth.length <= 100;
+  if (!ok) return res.status(400).json({ error: 'Đăng ký thông báo không hợp lệ.' });
+  pushSubs = pushSubs.filter((s) => s.endpoint !== sub.endpoint);
+  pushSubs.push({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } });
+  pushSubs = pushSubs.slice(-MAX_PUSH_SUBS);
+  writeJson('push.json', pushSubs);
+  res.json({ ok: true });
+});
+
+app.post('/api/push/unsubscribe', (req, res) => {
+  if (typeof req.body?.endpoint === 'string') pushRemove(req.body.endpoint);
+  res.json({ ok: true });
+});
+
+app.post('/api/push/test', async (req, res) => {
+  if (!pushSubs.length) return res.status(409).json({ error: 'Chưa có trình duyệt nào bật thông báo đẩy.' });
+  const sent = await pushSend({ id: 'test', title: 'MT BắtCuốc', body: 'Tin thử: thông báo đẩy đang hoạt động.' });
+  if (!sent) return res.status(502).json({ error: 'Không gửi được. Hãy tắt rồi bật lại công tắc Thông báo đẩy trên thiết bị này.' });
+  res.json({ ok: true, sent });
 });
 
 app.put('/api/telegram', async (req, res) => {

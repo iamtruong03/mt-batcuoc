@@ -1,0 +1,14 @@
+{
+  "name": "MT BắtCuốc",
+  "short_name": "BắtCuốc",
+  "description": "Bảng điều khiển bắt cuốc Zalo",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f7f5",
+  "theme_color": "#0b6e4f",
+  "lang": "vi",
+  "icons": [
+    { "src": "/logo.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
