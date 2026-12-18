@@ -56,15 +56,19 @@
       <div class="card switches">
         <label class="switch"><input type="checkbox" id="enabled"><span><b>Bật bắt cuốc</b><small>Quét tin nhắn mới trong các nhóm đã bật</small></span></label>
         <label class="switch"><input type="checkbox" id="push"><span><b>Thông báo đẩy</b><small id="push-note">Báo cuốc mới trên thiết bị này kể cả khi đã đóng trang</small></span></label>
-        <label class="switch"><input type="checkbox" id="sound"><span><b>Chuông báo</b><small>Kêu khi có cuốc mới (chỉ trên trình duyệt này)</small></span></label>
-        <label class="switch"><input type="checkbox" id="voice"><span><b>Đọc cuốc bằng giọng nói</b><small>Cần trình duyệt có giọng tiếng Việt</small></span></label>
+        <label class="switch"><input type="checkbox" id="sound"><span><b>Chuông báo</b><small id="sound-note">Kêu khi có cuốc mới lúc ứng dụng đang mở</small></span></label>
+        <label class="switch"><input type="checkbox" id="voice"><span><b>Đọc cuốc bằng giọng nói</b><small id="voice-note">Đọc to cuốc mới khi ứng dụng đang mở trên màn hình</small></span></label>
+        <label class="switch"><input type="checkbox" id="awake"><span><b>Giữ màn hình sáng</b><small id="awake-note">Để chuông và giọng đọc không bị tắt khi máy tự khóa màn hình</small></span></label>
       </div>
       <fieldset class="card mode">
         <legend>Khi có cuốc khớp từ khóa</legend>
         <label class="switch"><input type="radio" name="mode" id="mode-ask" value="ask"><span><b>Hỏi tôi: Nhận cuốc hoặc Không nhận</b><small>Gửi thông báo, bạn bấm NHẬN CUỐC thì hệ thống mới trả lời trong nhóm</small></span></label>
         <label class="switch"><input type="radio" name="mode" id="mode-auto" value="auto"><span><b>Tự động nhận</b><small>Trả lời ngay trong nhóm, không cần bấm; thông báo chỉ để bạn biết</small></span></label>
       </fieldset>
-      <p id="push-test-row" hidden><button id="push-test" class="btn ghost small" type="button">Gửi thông báo thử</button></p>
+      <p class="row wrap-row">
+        <button id="voice-test" class="btn ghost small" type="button">Thử chuông và giọng đọc</button>
+        <span id="push-test-row" hidden><button id="push-test" class="btn ghost small" type="button">Gửi thông báo thử</button></span>
+      </p>
       <div class="row">
         <h2>Cuốc đã bắt</h2>
         <button id="clear-rides" class="btn ghost small push" type="button">Xóa lịch sử</button>

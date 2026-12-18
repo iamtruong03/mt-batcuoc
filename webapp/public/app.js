@@ -363,46 +363,142 @@
     });
   }
 
-  // ------------------------------------------------------------ chuông và giọng đọc (lưu theo trình duyệt)
+  // ------------------------------------------------------------ chuông, giọng đọc, giữ màn hình sáng (lưu theo trình duyệt)
+  // Trình duyệt (nhất là iPhone) chỉ cho phát tiếng SAU một thao tác chạm của người dùng trong lần mở
+  // trang đó, nên ta "mở khóa" âm thanh ở lần chạm đầu tiên, và chỉ đọc được khi ứng dụng đang mở.
   var audioCtx = null;
+  var audioUnlocked = false;
+  var VOICE_HINT = 'Đọc to cuốc mới khi ứng dụng đang mở trên màn hình';
 
   function pref(key) {
     try { return localStorage.getItem('cuocnhanh.' + key) === '1'; } catch (e) { return false; }
   }
 
-  ['sound', 'voice'].forEach(function (key) {
-    $(key).checked = pref(key);
-    $(key).addEventListener('change', function () {
-      try { localStorage.setItem('cuocnhanh.' + key, this.checked ? '1' : '0'); } catch (e) { /* chế độ riêng tư */ }
-      // Trình duyệt chỉ cho phát tiếng sau một thao tác của người dùng.
-      if (key === 'sound' && this.checked) beep();
-    });
-  });
+  function voiceNote(text) { $('voice-note').textContent = text || VOICE_HINT; }
+
+  function viVoice() {
+    var voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+    for (var i = 0; i < voices.length; i++) if (/^vi\b/i.test(voices[i].lang.replace('_', '-'))) return voices[i];
+    return null;
+  }
+
+  function speak(text, silent) {
+    var synth = window.speechSynthesis;
+    if (!synth) return false;
+    try {
+      if (synth.paused) synth.resume();
+      var u = new SpeechSynthesisUtterance(text);
+      var voice = viVoice();
+      if (voice) u.voice = voice;
+      u.lang = 'vi-VN';
+      u.rate = 1.05;
+      if (silent) u.volume = 0;
+      synth.speak(u);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  var SOUND_HINT = 'Kêu khi có cuốc mới lúc ứng dụng đang mở';
+
+  function soundNote() {
+    var blocked = $('sound').checked && (!audioCtx || audioCtx.state !== 'running');
+    $('sound-note').textContent = blocked ? 'Chạm vào màn hình một lần để bật tiếng' : SOUND_HINT;
+  }
+
+  /** Tạo/đánh thức bộ phát âm thanh. Trên iPhone chỉ có tác dụng khi gọi từ một thao tác chạm. */
+  function ensureAudio() {
+    try {
+      // iPhone: phát qua kênh "playback" để chuông vẫn kêu khi gạt nút im lặng.
+      if (navigator.audioSession) navigator.audioSession.type = 'playback';
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state !== 'running') audioCtx.resume().then(soundNote, soundNote);
+    } catch (e) { /* trình duyệt không hỗ trợ âm thanh */ }
+    return audioCtx;
+  }
 
   function beep() {
+    var ctx = ensureAudio();
+    if (!ctx) return;
     try {
-      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-      if (audioCtx.state === 'suspended') audioCtx.resume();
-      [0, 0.18].forEach(function (at) {
-        var osc = audioCtx.createOscillator();
-        var gain = audioCtx.createGain();
-        osc.frequency.value = 880;
-        gain.gain.value = 0.25;
+      // Ba nốt đi lên, đủ to và dài để nghe được trong xe.
+      [[880, 0], [1175, 0.22], [1568, 0.44]].forEach(function (note) {
+        var at = ctx.currentTime + note[1];
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.value = note[0];
+        gain.gain.setValueAtTime(0.0001, at);
+        gain.gain.exponentialRampToValueAtTime(0.9, at + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.3);
         osc.connect(gain);
-        gain.connect(audioCtx.destination);
-        osc.start(audioCtx.currentTime + at);
-        osc.stop(audioCtx.currentTime + at + 0.12);
+        gain.connect(ctx.destination);
+        osc.start(at);
+        osc.stop(at + 0.32);
       });
     } catch (e) { /* trình duyệt không hỗ trợ âm thanh */ }
   }
 
+  // Mỗi lần chạm đều thử đánh thức âm thanh: iPhone tạm dừng nó mỗi khi ứng dụng xuống nền,
+  // và chỉ tính "thao tác của người dùng" ở lúc nhấc tay (touchend/click), không phải lúc chạm xuống.
+  function unlockAudio() {
+    ensureAudio();
+    if (!audioUnlocked && $('voice').checked) speak(' ', true); // câu rỗng, không tiếng: để trình duyệt cho phép đọc về sau
+    audioUnlocked = true;
+  }
+  ['touchend', 'click', 'keydown'].forEach(function (type) {
+    document.addEventListener(type, unlockAudio, { passive: true });
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') { if (audioCtx) audioCtx.resume().then(soundNote, soundNote); soundNote(); }
+  });
+
+  // --- giữ màn hình sáng: màn hình tắt thì trình duyệt dừng trang, chuông và giọng đọc cũng im
+  var wakeLock = null;
+
+  function applyWakeLock() {
+    var want = $('awake').checked && document.visibilityState === 'visible';
+    if (!want) {
+      if (wakeLock) { wakeLock.release().catch(function () {}); wakeLock = null; }
+      return;
+    }
+    if (wakeLock || !navigator.wakeLock) return;
+    navigator.wakeLock.request('screen').then(function (lock) {
+      wakeLock = lock;
+      lock.addEventListener('release', function () { if (wakeLock === lock) wakeLock = null; });
+    }, function () { /* hệ thống từ chối (pin yếu…) */ });
+  }
+  document.addEventListener('visibilitychange', applyWakeLock);
+
+  ['sound', 'voice', 'awake'].forEach(function (key) {
+    $(key).checked = pref(key);
+    $(key).addEventListener('change', function () {
+      try { localStorage.setItem('cuocnhanh.' + key, this.checked ? '1' : '0'); } catch (e) { /* chế độ riêng tư */ }
+      if (key === 'sound') { if (this.checked) beep(); soundNote(); }
+      if (key === 'awake') applyWakeLock();
+      if (key === 'voice') {
+        if (!this.checked) { voiceNote(); return; }
+        if (!window.speechSynthesis) { voiceNote('Trình duyệt này không hỗ trợ đọc bằng giọng nói.'); return; }
+        speak('Đã bật đọc cuốc.');
+        voiceNote(viVoice() ? '' : 'Thiết bị chưa có giọng tiếng Việt nên có thể đọc sai. Hãy tải giọng tiếng Việt trong cài đặt của máy.');
+      }
+    });
+  });
+  if (!navigator.wakeLock) {
+    $('awake').disabled = true;
+    $('awake-note').textContent = 'Trình duyệt này không hỗ trợ giữ màn hình sáng.';
+  }
+  applyWakeLock();
+  if (window.speechSynthesis) window.speechSynthesis.getVoices(); // một số trình duyệt nạp danh sách giọng chậm
+
+  $('voice-test').addEventListener('click', function () {
+    beep();
+    if (!speak('Cuốc mới, nhóm thử. Bảy chỗ Hà Nội đi Bắc Giang, đón ngay.')) voiceNote('Trình duyệt này không hỗ trợ đọc bằng giọng nói.');
+  });
+  soundNote();
+
   function alertRide(ride) {
     if ($('sound').checked) beep();
-    if ($('voice').checked && window.speechSynthesis) {
-      var u = new SpeechSynthesisUtterance('Cuốc mới, ' + ride.group + '. ' + ride.text);
-      u.lang = 'vi-VN';
-      window.speechSynthesis.speak(u);
-    }
+    if ($('voice').checked) speak('Cuốc mới, ' + ride.group + '. ' + ride.text);
   }
 
   // ------------------------------------------------------------ thông báo đẩy (theo từng trình duyệt)
