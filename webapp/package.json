@@ -1,0 +1,22 @@
+{
+  "name": "mt-batcuoc",
+  "version": "1.0.0",
+  "description": "Hệ thống bắt cuốc Zalo trên nền web",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node lib/keyword.test.js"
+  },
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "express": "^5.3.0",
+    "ws": "^8.23.3",
+    "zca-js": "^2.4.0"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
+}

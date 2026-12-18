@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>MT BắtCuốc – Bảng điều khiển</title>
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- Đăng nhập trang điều khiển -->
+<main id="login-view" class="center" hidden>
+  <form id="login-form" class="card login">
+    <img class="logo big" src="logo.svg" alt="">
+    <h1>MT BắtCuốc</h1>
+    <p class="muted">Nhập mật khẩu trang điều khiển.</p>
+    <label for="password">Mật khẩu</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <p id="login-error" class="error" hidden></p>
+    <button class="btn" type="submit">Đăng nhập</button>
+  </form>
+</main>
+
+<div id="app-view" hidden>
+  <header class="top">
+    <div class="wrap">
+      <img class="logo" src="logo.svg" alt="">
+      <strong class="brand">MT BắtCuốc</strong>
+      <span id="pill" class="pill">…</span>
+      <button id="logout" class="btn ghost small push" type="button">Thoát</button>
+    </div>
+    <nav class="wrap tabs" id="tabs">
+      <button type="button" data-tab="rides" class="active">Cuốc <span id="pending-count" class="count" hidden></span></button>
+      <button type="button" data-tab="keywords">Từ khóa</button>
+      <button type="button" data-tab="groups">Nhóm</button>
+      <button type="button" data-tab="zalo">Zalo</button>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    <p id="banner" class="banner" hidden></p>
+
+    <!-- CUỐC -->
+    <section id="tab-rides">
+      <div class="card switches">
+        <label class="switch"><input type="checkbox" id="enabled"><span><b>Bật bắt cuốc</b><small>Quét tin nhắn mới trong các nhóm đã bật</small></span></label>
+        <label class="switch"><input type="checkbox" id="autoMode"><span><b>Tự động nhận</b><small>Trả lời ngay khi tin khớp từ khóa, không cần bấm</small></span></label>
+        <label class="switch"><input type="checkbox" id="sound"><span><b>Chuông báo</b><small>Kêu khi có cuốc mới (chỉ trên trình duyệt này)</small></span></label>
+        <label class="switch"><input type="checkbox" id="voice"><span><b>Đọc cuốc bằng giọng nói</b><small>Cần trình duyệt có giọng tiếng Việt</small></span></label>
+      </div>
+      <div class="row">
+        <h2>Cuốc đã bắt</h2>
+        <button id="clear-rides" class="btn ghost small push" type="button">Xóa lịch sử</button>
+      </div>
+      <div id="rides" class="list"></div>
+    </section>
+
+    <!-- TỪ KHÓA -->
+    <section id="tab-keywords" hidden>
+      <p class="note">Mỗi dòng là một luật. Dùng dấu <code>+</code> để bắt buộc nhiều cụm cùng có mặt, ví dụ <code>san bay + 7 cho</code>. Gõ không dấu sẽ khớp cả tin có dấu; gõ có dấu thì chỉ khớp đúng dấu đó. Khớp nguyên từ: <code>sb</code> không khớp "usb".</p>
+      <div class="two">
+        <div class="card">
+          <label for="accept">Từ khóa nhận</label>
+          <textarea id="accept" rows="5" placeholder="san bay + 7 cho&#10;noi bai"></textarea>
+          <label for="scheduled">Từ khóa nhận (kèo hẹn giờ)</label>
+          <textarea id="scheduled" rows="3" placeholder="sang mai&#10;hen gio"></textarea>
+          <label for="exclude">Loại trừ các từ khóa</label>
+          <textarea id="exclude" rows="3" placeholder="da co xe&#10;huy"></textarea>
+          <label for="replyText">Nội dung trả lời khi nhận cuốc</label>
+          <input id="replyText" type="text" maxlength="200">
+          <label for="scheduledReplyText">Nội dung trả lời cho kèo hẹn giờ</label>
+          <input id="scheduledReplyText" type="text" maxlength="200">
+          <label for="delayMs">Độ trễ khi tự động nhận (mili giây)</label>
+          <input id="delayMs" type="number" min="0" max="60000" step="50">
+          <label class="check"><input type="checkbox" id="quote"> Trả lời kèm trích dẫn tin gốc</label>
+          <div class="row">
+            <button id="save-keywords" class="btn" type="button">Lưu</button>
+            <span id="save-note" class="muted"></span>
+          </div>
+        </div>
+        <div class="card">
+          <label for="sample">Kiểm thử từ khóa <small class="muted">– mỗi dòng là một tin mẫu, dùng từ khóa đang gõ bên cạnh</small></label>
+          <textarea id="sample" rows="6" placeholder="7 chỗ Mỹ Đình đi sân bay, đón ngay"></textarea>
+          <div id="test-results" class="list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- NHÓM -->
+    <section id="tab-groups" hidden>
+      <div class="card">
+        <div class="row wrap-row">
+          <input id="group-search" type="search" placeholder="Tìm nhóm…">
+          <button id="groups-on" class="btn ghost small" type="button">Bật tất cả</button>
+          <button id="groups-off" class="btn ghost small" type="button">Tắt tất cả</button>
+          <button id="groups-refresh" class="btn ghost small" type="button">Tải lại từ Zalo</button>
+        </div>
+        <label class="check"><input type="checkbox" id="newGroupsEnabled"> Tự bật cho nhóm mới xuất hiện</label>
+        <p id="group-summary" class="muted"></p>
+        <div id="groups" class="groups"></div>
+      </div>
+    </section>
+
+    <!-- ZALO -->
+    <section id="tab-zalo" hidden>
+      <div class="card zalo">
+        <h2>Tài khoản Zalo</h2>
+        <p id="zalo-text"></p>
+        <img id="qr" class="qr" alt="Mã QR đăng nhập Zalo" hidden>
+        <div class="row wrap-row">
+          <button id="zalo-login" class="btn" type="button">Đăng nhập bằng mã QR</button>
+          <button id="zalo-reconnect" class="btn ghost" type="button">Kết nối lại</button>
+          <button id="zalo-logout" class="btn ghost danger" type="button">Đăng xuất Zalo</button>
+        </div>
+        <ul class="muted">
+          <li>Mỗi tài khoản chỉ chạy được một phiên Zalo Web. Nếu bạn mở Zalo Web (chat.zalo.me) trên trình duyệt, hệ thống này sẽ bị ngắt.</li>
+          <li>Zalo trên điện thoại và máy tính (Zalo PC) vẫn dùng song song được.</li>
+          <li>Đây là kết nối không chính thức; Zalo có thể hạn chế hoặc khóa tài khoản dùng công cụ tự động.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script src="keyword.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

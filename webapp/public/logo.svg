@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="MT BắtCuốc">
+  <rect width="64" height="64" rx="14" fill="#0b6e4f"/>
+  <g fill="none" stroke="#fff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="11,42 11,19 21,32 31,19 31,42"/>
+    <path d="M37 19H55M46 19V42"/>
+  </g>
+  <path d="M11 52H38" stroke="#f5a623" stroke-width="4" stroke-linecap="round"/>
+  <path d="M45 52H47" stroke="#f5a623" stroke-width="4" stroke-linecap="round"/>
+  <path d="M53 52H54" stroke="#f5a623" stroke-width="4" stroke-linecap="round"/>
+</svg>

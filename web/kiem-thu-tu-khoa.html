@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kiểm thử từ khóa – Cuốc Nhanh</title>
+  <meta name="description" content="Thử bộ từ khóa bắt cuốc với tin nhắn mẫu trước khi dùng thật.">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html">
+      <svg viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="10" fill="#0b6e4f"/><path fill="#fff" d="M27 6 12 27h10l-3 15 17-23H25z"/></svg>
+      Cuốc Nhanh
+    </a>
+    <nav class="nav">
+      <a href="index.html#tinh-nang">Tính năng</a>
+      <a href="index.html#faq">Hỏi đáp</a>
+      <a class="active" href="kiem-thu-tu-khoa.html">Kiểm thử từ khóa</a>
+      <a href="lien-he.html">Liên hệ</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="page-head">
+    <div class="wrap">
+      <h1>Kiểm thử từ khóa</h1>
+      <p>Nhập từ khóa, dán vài tin nhắn mẫu và xem tin nào sẽ được nhận. Mọi thứ chạy ngay trên trình duyệt của bạn.</p>
+    </div>
+  </div>
+
+  <section>
+    <div class="wrap">
+      <div class="notice" style="margin-bottom:26px">
+        Mỗi dòng là một luật. Dùng dấu <code>+</code> để bắt buộc nhiều cụm cùng có mặt, ví dụ <code>san bay + 7 cho</code>.
+        Gõ <b>không dấu</b> sẽ khớp cả tin có dấu; gõ <b>có dấu</b> thì chỉ khớp đúng dấu đó. Từ khóa khớp nguyên từ: <code>sb</code> không khớp "usb".
+      </div>
+
+      <div class="toolbar">
+        <button class="btn small" id="example" type="button">Điền ví dụ</button>
+        <button class="btn small ghost" id="copy" type="button">Sao chép bộ từ khóa</button>
+        <button class="btn small ghost" id="clear" type="button">Xóa hết</button>
+        <span class="saved" id="saved">Đã lưu cài đặt</span>
+      </div>
+
+      <div class="tool">
+        <div>
+          <div class="field">
+            <label for="accept">Từ khóa nhận</label>
+            <textarea id="accept" rows="5" placeholder="san bay + 7 cho&#10;noi bai"></textarea>
+          </div>
+          <div class="field">
+            <label for="scheduled">Từ khóa nhận (kèo hẹn giờ)</label>
+            <textarea id="scheduled" rows="3" placeholder="sang mai&#10;hen gio"></textarea>
+          </div>
+          <div class="field">
+            <label for="exclude">Loại trừ các từ khóa</label>
+            <textarea id="exclude" rows="3" placeholder="da co xe&#10;huy"></textarea>
+          </div>
+        </div>
+        <div>
+          <div class="field">
+            <label for="sample">Tin nhắn mẫu <span class="hint">– mỗi dòng là một tin</span></label>
+            <textarea id="sample" rows="6" placeholder="7 chỗ Mỹ Đình đi sân bay, đón ngay"></textarea>
+          </div>
+          <label>Kết quả</label>
+          <div class="results" id="results"><p class="empty">Nhập tin nhắn mẫu để xem kết quả.</p></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div>© <span id="year"></span> Cuốc Nhanh</div>
+    <div>
+      <a href="dieu-khoan.html">Điều khoản sử dụng</a>
+      <a href="chinh-sach.html">Chính sách quyền riêng tư</a>
+      <a href="lien-he.html">Liên hệ</a>
+    </div>
+    <div class="disclaimer">Cuốc Nhanh là công cụ độc lập của bên thứ ba, không liên kết, không được tài trợ hay xác nhận bởi Zalo / VNG.</div>
+  </div>
+</footer>
+
+<script src="js/keyword.js"></script>
+<script>
+(function () {
+  document.getElementById('year').textContent = new Date().getFullYear();
+
+  var KEY = 'cuocnhanh.keywords.v1';
+  var ids = ['accept', 'scheduled', 'exclude', 'sample'];
+  var el = {};
+  ids.forEach(function (id) { el[id] = document.getElementById(id); });
+  var results = document.getElementById('results');
+  var saved = document.getElementById('saved');
+  var savedTimer;
+
+  var VERDICT = {
+    ACCEPT: function (r) { return ['accept', 'NHẬN — khớp luật: ' + r.rule]; },
+    SCHEDULED: function (r) { return ['accept', 'NHẬN (kèo hẹn giờ) — khớp luật: ' + r.rule]; },
+    EXCLUDED: function (r) { return ['excluded', 'BỎ QUA — dính từ loại trừ: ' + r.rule]; },
+    NONE: function () { return ['none', 'BỎ QUA — không khớp từ khóa nào']; }
+  };
+
+  function render() {
+    var lines = el.sample.value.split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+    results.textContent = '';
+    if (!lines.length) {
+      var p = document.createElement('p');
+      p.className = 'empty';
+      p.textContent = 'Nhập tin nhắn mẫu để xem kết quả.';
+      results.appendChild(p);
+      return;
+    }
+    lines.forEach(function (line) {
+      var r = KeywordEngine.evaluate(line, el.accept.value, el.scheduled.value, el.exclude.value);
+      var v = VERDICT[r.kind](r);
+      var box = document.createElement('div');
+      box.className = 'result ' + v[0];
+      var msg = document.createElement('p');
+      msg.className = 'msg';
+      msg.textContent = line;
+      var verdict = document.createElement('div');
+      verdict.className = 'verdict';
+      verdict.textContent = v[1];
+      box.appendChild(msg);
+      box.appendChild(verdict);
+      results.appendChild(box);
+    });
+  }
+
+  function flash(text) {
+    saved.textContent = text;
+    saved.classList.add('show');
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(function () { saved.classList.remove('show'); }, 1500);
+  }
+
+  function save() {
+    var data = {};
+    ids.forEach(function (id) { data[id] = el[id].value; });
+    try { localStorage.setItem(KEY, JSON.stringify(data)); flash('Đã lưu cài đặt'); } catch (e) { /* chế độ riêng tư */ }
+  }
+
+  function load() {
+    try {
+      var data = JSON.parse(localStorage.getItem(KEY) || '{}');
+      ids.forEach(function (id) { if (typeof data[id] === 'string') el[id].value = data[id]; });
+    } catch (e) { /* bỏ qua dữ liệu hỏng */ }
+  }
+
+  ids.forEach(function (id) {
+    el[id].addEventListener('input', function () { render(); save(); });
+  });
+
+  document.getElementById('example').addEventListener('click', function () {
+    el.accept.value = 'san bay + 7 cho\nnoi bai\nsb';
+    el.scheduled.value = 'sang mai\nhen gio';
+    el.exclude.value = 'da co xe\nhuy';
+    el.sample.value = [
+      '7 chỗ Mỹ Đình đi sân bay, đón ngay',
+      '4 chỗ Cầu Giấy đi sân bay',
+      '5h sáng mai Hà Đông đi Nội Bài',
+      'Cuốc Nội Bài đã có xe nhé ae',
+      'Ai bán usb giá rẻ không'
+    ].join('\n');
+    render(); save();
+  });
+
+  document.getElementById('clear').addEventListener('click', function () {
+    ids.forEach(function (id) { el[id].value = ''; });
+    render(); save();
+  });
+
+  document.getElementById('copy').addEventListener('click', function () {
+    var text = 'Từ khóa nhận:\n' + el.accept.value.trim() +
+      '\n\nTừ khóa nhận (kèo hẹn giờ):\n' + el.scheduled.value.trim() +
+      '\n\nLoại trừ:\n' + el.exclude.value.trim() + '\n';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { flash('Đã sao chép'); },
+        function () { flash('Không sao chép được'); }
+      );
+    } else {
+      flash('Trình duyệt không hỗ trợ sao chép');
+    }
+  });
+
+  load();
+  render();
+})();
+</script>
+</body>
+</html>

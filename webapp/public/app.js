@@ -1,0 +1,349 @@
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var state = { status: null, settings: null, groups: {}, rides: [] };
+  var ws = null;
+  var keywordsDirty = false;
+  var KEYWORD_FIELDS = ['accept', 'scheduled', 'exclude', 'replyText', 'scheduledReplyText', 'delayMs'];
+
+  // ------------------------------------------------------------ tiện ích
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function api(method, url, body) {
+    return fetch(url, {
+      method: method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      credentials: 'same-origin'
+    }).then(function (res) {
+      if (res.status === 401 && url !== '/api/login') { showLogin(); throw new Error('Chưa đăng nhập.'); }
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) throw new Error(data.error || 'Có lỗi xảy ra (' + res.status + ').');
+        return data;
+      });
+    });
+  }
+
+  function banner(text) {
+    $('banner').textContent = text || '';
+    $('banner').hidden = !text;
+  }
+
+  function fail(e) { banner(e.message); }
+
+  // ------------------------------------------------------------ đăng nhập trang
+  function showLogin() {
+    if (ws) { ws.onclose = null; ws.close(); ws = null; }
+    $('app-view').hidden = true;
+    $('login-view').hidden = false;
+    $('password').focus();
+  }
+
+  function showApp() {
+    $('login-view').hidden = true;
+    $('app-view').hidden = false;
+    connect();
+  }
+
+  $('login-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    $('login-error').hidden = true;
+    api('POST', '/api/login', { password: $('password').value }).then(function () {
+      $('password').value = '';
+      showApp();
+    }, function (e) {
+      $('login-error').textContent = e.message;
+      $('login-error').hidden = false;
+    });
+  });
+
+  $('logout').addEventListener('click', function () {
+    api('POST', '/api/logout').then(showLogin, showLogin);
+  });
+
+  // ------------------------------------------------------------ kết nối trực tiếp
+  function connect() {
+    if (ws) return;
+    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(proto + location.host + '/ws');
+    ws.onmessage = function (ev) { handle(JSON.parse(ev.data)); };
+    ws.onopen = function () { banner(''); };
+    ws.onclose = function () {
+      ws = null;
+      if ($('app-view').hidden) return;
+      banner('Mất kết nối tới máy chủ, đang thử lại…');
+      // Kiểm tra còn đăng nhập không rồi mới nối lại.
+      setTimeout(function () {
+        api('GET', '/api/state').then(connect, function () { if (!$('app-view').hidden) setTimeout(connect, 3000); });
+      }, 2000);
+    };
+  }
+
+  function handle(msg) {
+    switch (msg.type) {
+      case 'state':
+        state.status = msg.status; state.settings = msg.settings; state.groups = msg.groups; state.rides = msg.rides;
+        renderStatus(); renderSettings(true); renderGroups(); renderRides();
+        break;
+      case 'status': state.status = msg.status; renderStatus(); break;
+      case 'settings': state.settings = msg.settings; renderSettings(false); break;
+      case 'groups': state.groups = msg.groups; renderGroups(); break;
+      case 'rides': state.rides = msg.rides; renderRides(); break;
+      case 'ride': {
+        var i = state.rides.findIndex(function (r) { return r.id === msg.ride.id; });
+        if (i >= 0) state.rides[i] = msg.ride; else state.rides.unshift(msg.ride);
+        renderRides();
+        if (msg.isNew) alertRide(msg.ride);
+        break;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ trạng thái Zalo
+  var STATE_LABEL = {
+    logged_out: ['Chưa đăng nhập Zalo', 'bad'],
+    qr: ['Chờ quét mã QR', 'warn'],
+    scanned: ['Chờ xác nhận trên điện thoại', 'warn'],
+    connecting: ['Đang kết nối…', 'warn'],
+    connected: ['Đã kết nối Zalo', 'ok'],
+    disconnected: ['Mất kết nối Zalo', 'bad']
+  };
+
+  function renderStatus() {
+    var s = state.status;
+    var label = STATE_LABEL[s.state] || [s.state, ''];
+    var listening = s.state === 'connected' && state.settings && state.settings.enabled;
+    $('pill').textContent = listening ? 'Đang bắt cuốc' : (s.state === 'connected' ? 'Đã kết nối – đang tắt' : label[0]);
+    $('pill').className = 'pill ' + (s.state === 'connected' && !listening ? 'warn' : label[1]);
+
+    var text = label[0];
+    if (s.account && s.account.name) text += ' — ' + s.account.name;
+    if (s.state === 'qr') text = s.qr ? 'Mở Zalo trên điện thoại → quét mã QR bên dưới.' : 'Đang tạo mã QR…';
+    if (s.state === 'scanned') text = 'Đã quét' + (s.account ? ' (' + s.account.name + ')' : '') + '. Hãy bấm xác nhận trên điện thoại.';
+    if (s.message) text += ' ' + s.message;
+    $('zalo-text').textContent = text;
+
+    $('qr').hidden = !(s.state === 'qr' && s.qr);
+    if (s.state === 'qr' && s.qr) $('qr').src = 'data:image/png;base64,' + s.qr;
+
+    var busy = s.state === 'qr' || s.state === 'scanned' || s.state === 'connecting';
+    $('zalo-login').hidden = s.state === 'connected' || busy;
+    $('zalo-reconnect').hidden = s.state !== 'disconnected';
+    $('zalo-logout').hidden = s.state === 'logged_out';
+    $('zalo-logout').textContent = busy && s.state !== 'connecting' ? 'Hủy' : 'Đăng xuất Zalo';
+  }
+
+  $('zalo-login').addEventListener('click', function () { api('POST', '/api/zalo/login').catch(fail); });
+  $('zalo-reconnect').addEventListener('click', function () { api('POST', '/api/zalo/reconnect').catch(fail); });
+  $('zalo-logout').addEventListener('click', function () {
+    if (state.status.state === 'connected' && !confirm('Đăng xuất tài khoản Zalo khỏi hệ thống?')) return;
+    api('POST', '/api/zalo/logout').catch(fail);
+  });
+
+  // ------------------------------------------------------------ cài đặt
+  function renderSettings(force) {
+    var s = state.settings;
+    ['enabled', 'autoMode', 'quote', 'newGroupsEnabled'].forEach(function (k) { $(k).checked = !!s[k]; });
+    // Không ghi đè lên nội dung người dùng đang gõ dở.
+    if (force || !keywordsDirty) {
+      KEYWORD_FIELDS.forEach(function (k) { $(k).value = s[k]; });
+      keywordsDirty = false;
+      $('save-note').textContent = '';
+    }
+    renderStatus();
+    renderTest();
+  }
+
+  function saveSetting(patch) { return api('PUT', '/api/settings', patch).catch(fail); }
+
+  $('enabled').addEventListener('change', function () { saveSetting({ enabled: this.checked }); });
+  $('newGroupsEnabled').addEventListener('change', function () { saveSetting({ newGroupsEnabled: this.checked }); });
+  $('quote').addEventListener('change', function () { saveSetting({ quote: this.checked }); });
+  $('autoMode').addEventListener('change', function () {
+    if (this.checked && !confirm('Bật tự động nhận? Hệ thống sẽ tự trả lời trong nhóm mỗi khi có tin khớp từ khóa.')) {
+      this.checked = false;
+      return;
+    }
+    saveSetting({ autoMode: this.checked });
+  });
+
+  KEYWORD_FIELDS.forEach(function (k) {
+    $(k).addEventListener('input', function () {
+      keywordsDirty = true;
+      $('save-note').textContent = 'Có thay đổi chưa lưu';
+      renderTest();
+    });
+  });
+
+  $('save-keywords').addEventListener('click', function () {
+    var patch = {};
+    KEYWORD_FIELDS.forEach(function (k) { patch[k] = $(k).value; });
+    patch.delayMs = Number(patch.delayMs || 0);
+    api('PUT', '/api/settings', patch).then(function () {
+      keywordsDirty = false;
+      $('save-note').textContent = 'Đã lưu';
+    }, function (e) { $('save-note').textContent = e.message; });
+  });
+
+  // ------------------------------------------------------------ kiểm thử từ khóa
+  var VERDICT = {
+    ACCEPT: function (r) { return ['accept', 'NHẬN — khớp luật: ' + r.rule]; },
+    SCHEDULED: function (r) { return ['accept', 'NHẬN (kèo hẹn giờ) — khớp luật: ' + r.rule]; },
+    EXCLUDED: function (r) { return ['excluded', 'BỎ QUA — dính từ loại trừ: ' + r.rule]; },
+    NONE: function () { return ['none', 'BỎ QUA — không khớp từ khóa nào']; }
+  };
+
+  function renderTest() {
+    var box = $('test-results');
+    box.textContent = '';
+    $('sample').value.split('\n').map(function (s) { return s.trim(); }).filter(Boolean).forEach(function (line) {
+      var r = KeywordEngine.evaluate(line, $('accept').value, $('scheduled').value, $('exclude').value);
+      var v = VERDICT[r.kind](r);
+      var item = el('div', 'result ' + v[0]);
+      item.appendChild(el('p', '', line));
+      item.appendChild(el('b', '', v[1]));
+      box.appendChild(item);
+    });
+  }
+  $('sample').addEventListener('input', renderTest);
+
+  // ------------------------------------------------------------ nhóm
+  function renderGroups() {
+    var box = $('groups');
+    var q = $('group-search').value.trim().toLowerCase();
+    var ids = Object.keys(state.groups).sort(function (a, b) {
+      return state.groups[a].name.localeCompare(state.groups[b].name, 'vi');
+    });
+    var on = ids.filter(function (id) { return state.groups[id].enabled; }).length;
+    $('group-summary').textContent = ids.length
+      ? 'Đang bật ' + on + '/' + ids.length + ' nhóm.'
+      : 'Chưa có nhóm nào. Danh sách sẽ được tải sau khi đăng nhập Zalo.';
+    box.textContent = '';
+    ids.forEach(function (id) {
+      var g = state.groups[id];
+      if (q && g.name.toLowerCase().indexOf(q) < 0) return;
+      var row = el('label', 'group');
+      var cb = el('input');
+      cb.type = 'checkbox';
+      cb.checked = g.enabled;
+      cb.addEventListener('change', function () {
+        api('PUT', '/api/groups', { id: id, enabled: cb.checked }).catch(fail);
+      });
+      row.appendChild(cb);
+      row.appendChild(el('span', '', g.name));
+      box.appendChild(row);
+    });
+  }
+  $('group-search').addEventListener('input', renderGroups);
+  $('groups-on').addEventListener('click', function () { api('PUT', '/api/groups', { enabled: true }).catch(fail); });
+  $('groups-off').addEventListener('click', function () { api('PUT', '/api/groups', { enabled: false }).catch(fail); });
+  $('groups-refresh').addEventListener('click', function () {
+    var btn = this;
+    btn.disabled = true;
+    api('POST', '/api/groups/refresh').catch(fail).then(function () { btn.disabled = false; });
+  });
+
+  // ------------------------------------------------------------ cuốc
+  function time(t) {
+    return new Date(t).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit', day: '2-digit', month: '2-digit' });
+  }
+
+  function renderRides() {
+    var box = $('rides');
+    box.textContent = '';
+    var waiting = 0;
+    if (!state.rides.length) box.appendChild(el('p', 'empty', 'Chưa bắt được cuốc nào.'));
+    state.rides.forEach(function (r) {
+      var card = el('div', 'ride ' + r.status);
+      card.appendChild(el('div', 'meta', time(r.time) + ' • ' + r.group + (r.scheduled ? ' • hẹn giờ' : '')));
+      card.appendChild(el('div', 'text', (r.sender ? r.sender + ': ' : '') + r.text));
+      card.appendChild(el('div', 'rule', 'Luật: ' + r.rule));
+      card.appendChild(el('div', 'state', r.statusText));
+      if (r.status === 'pending') {
+        waiting++;
+        var actions = el('div', 'actions');
+        var accept = el('button', 'btn big', 'NHẬN CUỐC');
+        accept.type = 'button';
+        accept.addEventListener('click', function () {
+          accept.disabled = true;
+          api('POST', '/api/rides/' + r.id + '/accept').catch(fail);
+        });
+        var skip = el('button', 'btn ghost', 'Bỏ qua');
+        skip.type = 'button';
+        skip.addEventListener('click', function () { api('POST', '/api/rides/' + r.id + '/skip').catch(fail); });
+        actions.appendChild(accept);
+        actions.appendChild(skip);
+        card.appendChild(actions);
+      }
+      box.appendChild(card);
+    });
+    $('pending-count').textContent = waiting;
+    $('pending-count').hidden = !waiting;
+    document.title = (waiting ? '(' + waiting + ') ' : '') + 'MT BắtCuốc – Bảng điều khiển';
+  }
+
+  $('clear-rides').addEventListener('click', function () {
+    if (confirm('Xóa toàn bộ lịch sử cuốc?')) api('DELETE', '/api/rides').catch(fail);
+  });
+
+  // ------------------------------------------------------------ chuông và giọng đọc (lưu theo trình duyệt)
+  var audioCtx = null;
+
+  function pref(key) {
+    try { return localStorage.getItem('cuocnhanh.' + key) === '1'; } catch (e) { return false; }
+  }
+
+  ['sound', 'voice'].forEach(function (key) {
+    $(key).checked = pref(key);
+    $(key).addEventListener('change', function () {
+      try { localStorage.setItem('cuocnhanh.' + key, this.checked ? '1' : '0'); } catch (e) { /* chế độ riêng tư */ }
+      // Trình duyệt chỉ cho phát tiếng sau một thao tác của người dùng.
+      if (key === 'sound' && this.checked) beep();
+    });
+  });
+
+  function beep() {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      [0, 0.18].forEach(function (at) {
+        var osc = audioCtx.createOscillator();
+        var gain = audioCtx.createGain();
+        osc.frequency.value = 880;
+        gain.gain.value = 0.25;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(audioCtx.currentTime + at);
+        osc.stop(audioCtx.currentTime + at + 0.12);
+      });
+    } catch (e) { /* trình duyệt không hỗ trợ âm thanh */ }
+  }
+
+  function alertRide(ride) {
+    if ($('sound').checked) beep();
+    if ($('voice').checked && window.speechSynthesis) {
+      var u = new SpeechSynthesisUtterance('Cuốc mới, ' + ride.group + '. ' + ride.text);
+      u.lang = 'vi-VN';
+      window.speechSynthesis.speak(u);
+    }
+  }
+
+  // ------------------------------------------------------------ tab
+  $('tabs').addEventListener('click', function (ev) {
+    var btn = ev.target.closest('button[data-tab]');
+    if (!btn) return;
+    Array.prototype.forEach.call($('tabs').children, function (b) { b.classList.toggle('active', b === btn); });
+    ['rides', 'keywords', 'groups', 'zalo'].forEach(function (t) { $('tab-' + t).hidden = t !== btn.dataset.tab; });
+  });
+
+  // ------------------------------------------------------------ khởi động
+  fetch('/api/state', { credentials: 'same-origin' }).then(function (res) {
+    if (res.ok) showApp(); else showLogin();
+  }, showLogin);
+})();

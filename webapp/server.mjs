@@ -1,0 +1,509 @@
+// MT BắtCuốc – hệ thống bắt cuốc trên nền web.
+// Chạy: npm start   (xem biến môi trường ở phần CẤU HÌNH bên dưới)
+
+import express from 'express';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { WebSocketServer } from 'ws';
+import { Zalo, ThreadType, LoginQRCallbackEventType, CloseReason } from 'zca-js';
+
+const require = createRequire(import.meta.url);
+const { evaluate } = require('./lib/keyword.js');
+
+// ---------------------------------------------------------------- CẤU HÌNH
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '127.0.0.1'; // đặt HOST=0.0.0.0 khi chạy sau reverse proxy HTTPS
+const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const MAX_RIDES = 300;
+const STALE_MS = 60_000; // bỏ qua tin cũ hơn mức này (tránh nhận nhầm sau khi kết nối lại)
+const SESSION_MS = 7 * 24 * 3600 * 1000;
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+// ---------------------------------------------------------------- LƯU TRỮ
+function readJson(name, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(DATA_DIR, name), 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(name, value) {
+  const file = path.join(DATA_DIR, name);
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+const DEFAULT_SETTINGS = {
+  enabled: false,
+  autoMode: false,
+  quote: true,
+  newGroupsEnabled: true,
+  replyText: 'nhận',
+  scheduledReplyText: 'nhận',
+  delayMs: 0,
+  accept: '',
+  scheduled: '',
+  exclude: '',
+};
+
+let settings = { ...DEFAULT_SETTINGS, ...readJson('settings.json', {}) };
+/** @type {Record<string, {name: string, enabled: boolean}>} */
+let groups = readJson('groups.json', {});
+let rides = readJson('rides.json', []).map((r) =>
+  r.status === 'pending' || r.status === 'sending'
+    ? { ...r, status: 'expired', statusText: 'Hết hạn (máy chủ đã khởi động lại)' }
+    : r
+);
+
+let ridesTimer = null;
+function saveRidesSoon() {
+  if (ridesTimer) return;
+  ridesTimer = setTimeout(() => {
+    ridesTimer = null;
+    writeJson('rides.json', rides);
+  }, 500);
+}
+
+// Mật khẩu trang điều khiển: lấy từ ADMIN_PASSWORD, nếu không có thì tự sinh và lưu lại.
+let adminPassword = process.env.ADMIN_PASSWORD;
+if (!adminPassword) {
+  const cfg = readJson('admin.json', null);
+  if (cfg?.password) adminPassword = cfg.password;
+  else {
+    adminPassword = crypto.randomBytes(9).toString('base64url');
+    writeJson('admin.json', { password: adminPassword });
+  }
+  console.log(`Mật khẩu trang điều khiển: ${adminPassword}  (đổi bằng biến ADMIN_PASSWORD)`);
+}
+
+// ---------------------------------------------------------------- PHÁT TRẠNG THÁI
+const wss = new WebSocketServer({ noServer: true });
+
+function broadcast(msg) {
+  const data = JSON.stringify(msg);
+  for (const client of wss.clients) if (client.readyState === 1) client.send(data);
+}
+
+const status = { state: 'logged_out', qr: null, account: null, message: '' };
+
+function setStatus(patch) {
+  Object.assign(status, patch);
+  broadcast({ type: 'status', status });
+}
+
+// ---------------------------------------------------------------- ZALO
+const zalo = new Zalo({ selfListen: false, checkUpdate: false, logging: false });
+let api = null;
+let generation = 0; // tăng mỗi lần đổi phiên để bỏ qua sự kiện của phiên cũ
+let qrActions = null;
+let qrCancelled = false;
+const pending = new Map(); // rideId -> { threadId, data } cho chế độ nhận 1 chạm
+const seenMsgIds = new Set();
+
+function errText(e) {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function detach() {
+  generation++;
+  try {
+    api?.listener.stop();
+  } catch { /* phiên đã đóng */ }
+  api = null;
+}
+
+async function attach(newApi) {
+  detach();
+  const gen = generation;
+  api = newApi;
+  const live = () => gen === generation;
+
+  api.listener.on('connected', () => live() && setStatus({ state: 'connected', message: '' }));
+  api.listener.on('disconnected', () => live() && setStatus({ message: 'Mất kết nối, đang thử lại…' }));
+  api.listener.on('closed', (code) => {
+    if (!live()) return;
+    const why =
+      code === CloseReason.DuplicateConnection || code === CloseReason.KickConnection
+        ? 'Zalo Web đang được mở ở nơi khác nên phiên này bị ngắt. Đóng Zalo Web rồi bấm Kết nối lại.'
+        : `Kết nối đã đóng (mã ${code}).`;
+    setStatus({ state: 'disconnected', message: why });
+  });
+  api.listener.on('error', (e) => console.error('Lỗi listener:', errText(e)));
+  api.listener.on('message', (m) => {
+    if (!live()) return;
+    try {
+      onMessage(m);
+    } catch (e) {
+      console.error('Lỗi xử lý tin:', errText(e));
+    }
+  });
+  api.listener.start({ retryOnClose: true });
+  setStatus({ state: 'connecting', qr: null, message: '' });
+
+  try {
+    const { profile } = await api.fetchAccountInfo();
+    if (live()) setStatus({ account: { name: profile.displayName || profile.zaloName || 'Tài khoản Zalo', avatar: profile.avatar || '' } });
+  } catch (e) {
+    console.error('Không lấy được thông tin tài khoản:', errText(e));
+  }
+  refreshGroups(gen).catch((e) => console.error('Không tải được danh sách nhóm:', errText(e)));
+}
+
+async function refreshGroups(gen) {
+  const all = await api.getAllGroups();
+  const ids = Object.keys(all.gridVerMap || {});
+  for (let i = 0; i < ids.length; i += 50) {
+    if (gen !== generation) return;
+    const info = await api.getGroupInfo(ids.slice(i, i + 50));
+    for (const [id, g] of Object.entries(info.gridInfoMap || {})) {
+      groups[id] = { name: g.name || id, enabled: groups[id]?.enabled ?? settings.newGroupsEnabled };
+    }
+  }
+  writeJson('groups.json', groups);
+  broadcast({ type: 'groups', groups });
+}
+
+function ensureGroup(id) {
+  if (!groups[id]) {
+    groups[id] = { name: `Nhóm ${id}`, enabled: settings.newGroupsEnabled };
+    writeJson('groups.json', groups);
+    broadcast({ type: 'groups', groups });
+    const gen = generation;
+    api?.getGroupInfo(id).then((info) => {
+      const name = info.gridInfoMap?.[id]?.name;
+      if (!name || gen !== generation || !groups[id]) return;
+      groups[id].name = name;
+      writeJson('groups.json', groups);
+      broadcast({ type: 'groups', groups });
+    }).catch(() => {});
+  }
+  return groups[id];
+}
+
+function updateRide(id, patch) {
+  const ride = rides.find((r) => r.id === id);
+  if (!ride) return;
+  Object.assign(ride, patch);
+  saveRidesSoon();
+  broadcast({ type: 'ride', ride });
+}
+
+async function sendReply(ride, src, how) {
+  const text = ride.scheduled ? settings.scheduledReplyText : settings.replyText;
+  if (!api) {
+    updateRide(ride.id, { status: 'failed', statusText: 'Chưa kết nối Zalo' });
+    return;
+  }
+  try {
+    await api.sendMessage(settings.quote ? { msg: text, quote: src.data } : { msg: text }, src.threadId, ThreadType.Group);
+    updateRide(ride.id, { status: 'accepted', statusText: `${how}: "${text}"` });
+  } catch (e) {
+    updateRide(ride.id, { status: 'failed', statusText: `Gửi thất bại: ${errText(e)}` });
+  }
+}
+
+function onMessage(m) {
+  if (m.type !== ThreadType.Group || m.isSelf) return;
+  const text = m.data.content;
+  if (typeof text !== 'string' || !text.trim()) return;
+
+  const msgId = String(m.data.msgId);
+  if (seenMsgIds.has(msgId)) return;
+  seenMsgIds.add(msgId);
+  if (seenMsgIds.size > 2000) seenMsgIds.delete(seenMsgIds.values().next().value);
+
+  const group = ensureGroup(m.threadId);
+  if (!settings.enabled || !group.enabled) return;
+
+  const ts = Number(m.data.ts);
+  if (Number.isFinite(ts) && Date.now() - ts > STALE_MS) return;
+
+  const result = evaluate(text, settings.accept, settings.scheduled, settings.exclude);
+  if (result.kind !== 'ACCEPT' && result.kind !== 'SCHEDULED') return;
+
+  const ride = {
+    id: crypto.randomUUID(),
+    time: Date.now(),
+    groupId: m.threadId,
+    group: group.name,
+    sender: m.data.dName || '',
+    text,
+    rule: result.rule,
+    scheduled: result.kind === 'SCHEDULED',
+    status: settings.autoMode ? 'sending' : 'pending',
+    statusText: settings.autoMode ? 'Đang gửi…' : 'Chờ bạn bấm Nhận',
+  };
+  rides.unshift(ride);
+  for (const old of rides.splice(MAX_RIDES)) pending.delete(old.id);
+  saveRidesSoon();
+  broadcast({ type: 'ride', ride, isNew: true });
+
+  const src = { threadId: m.threadId, data: m.data };
+  if (settings.autoMode) setTimeout(() => sendReply(ride, src, 'Đã tự động nhận'), settings.delayMs);
+  else pending.set(ride.id, src);
+}
+
+async function loginSaved() {
+  const cred = readJson('credentials.json', null);
+  if (!cred) return false;
+  setStatus({ state: 'connecting', qr: null, message: '' });
+  try {
+    await attach(await zalo.login(cred));
+    return true;
+  } catch (e) {
+    console.error('Đăng nhập lại thất bại:', errText(e));
+    setStatus({ state: 'logged_out', account: null, message: 'Phiên Zalo đã hết hạn, hãy quét mã QR lại.' });
+    return false;
+  }
+}
+
+async function loginQr() {
+  if (['qr', 'scanned', 'connecting'].includes(status.state)) return;
+  detach();
+  qrCancelled = false;
+  setStatus({ state: 'qr', qr: null, account: null, message: '' });
+  try {
+    const newApi = await zalo.loginQR({}, (ev) => {
+      switch (ev.type) {
+        case LoginQRCallbackEventType.QRCodeGenerated:
+          qrActions = ev.actions;
+          setStatus({ state: 'qr', qr: ev.data.image, message: '' });
+          break;
+        case LoginQRCallbackEventType.QRCodeExpired:
+          ev.actions.retry();
+          break;
+        case LoginQRCallbackEventType.QRCodeScanned:
+          setStatus({ state: 'scanned', qr: null, account: { name: ev.data.display_name, avatar: ev.data.avatar } });
+          break;
+        case LoginQRCallbackEventType.QRCodeDeclined:
+          setStatus({ state: 'qr', qr: null, account: null, message: 'Bạn đã từ chối trên điện thoại. Đang tạo mã mới…' });
+          ev.actions.retry();
+          break;
+        case LoginQRCallbackEventType.GotLoginInfo:
+          writeJson('credentials.json', ev.data);
+          break;
+      }
+    });
+    qrActions = null;
+    await attach(newApi);
+  } catch (e) {
+    qrActions = null;
+    // Người dùng tự bấm Hủy thì không báo lỗi.
+    setStatus({ state: 'logged_out', qr: null, account: null, message: qrCancelled ? '' : `Đăng nhập chưa thành công: ${errText(e)}` });
+  }
+}
+
+function logout() {
+  qrCancelled = true;
+  try {
+    qrActions?.abort();
+  } catch { /* không có mã QR đang chờ */ }
+  qrActions = null;
+  detach();
+  pending.clear();
+  fs.rmSync(path.join(DATA_DIR, 'credentials.json'), { force: true });
+  setStatus({ state: 'logged_out', qr: null, account: null, message: '' });
+}
+
+// ---------------------------------------------------------------- HTTP
+const app = express();
+if (TRUST_PROXY) app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(express.json({ limit: '100kb' }));
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' data: https:; connect-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+  });
+  next();
+});
+
+const sessions = new Map(); // token -> hết hạn
+const attempts = new Map(); // ip -> { count, reset }
+
+function parseCookies(header = '') {
+  return Object.fromEntries(
+    header.split(';').map((p) => p.trim().split('=')).filter((p) => p.length === 2)
+  );
+}
+
+function isAuthed(req) {
+  const sid = parseCookies(req.headers.cookie).sid;
+  const exp = sid && sessions.get(sid);
+  if (!exp) return false;
+  if (exp < Date.now()) {
+    sessions.delete(sid);
+    return false;
+  }
+  return true;
+}
+
+function safeEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+app.post('/api/login', (req, res) => {
+  const now = Date.now();
+  const a = attempts.get(req.ip);
+  if (a && a.reset > now && a.count >= 5) {
+    return res.status(429).json({ error: 'Thử sai quá nhiều lần. Đợi một phút rồi thử lại.' });
+  }
+  if (!safeEqual(req.body?.password ?? '', adminPassword)) {
+    attempts.set(req.ip, a && a.reset > now ? { ...a, count: a.count + 1 } : { count: 1, reset: now + 60_000 });
+    return res.status(401).json({ error: 'Sai mật khẩu.' });
+  }
+  attempts.delete(req.ip);
+  const sid = crypto.randomBytes(32).toString('base64url');
+  sessions.set(sid, now + SESSION_MS);
+  res.cookie('sid', sid, { httpOnly: true, sameSite: 'strict', secure: req.secure, maxAge: SESSION_MS, path: '/' });
+  res.json({ ok: true });
+});
+
+app.post('/api/logout', (req, res) => {
+  sessions.delete(parseCookies(req.headers.cookie).sid);
+  res.clearCookie('sid', { path: '/' });
+  res.json({ ok: true });
+});
+
+app.use('/api', (req, res, next) => (isAuthed(req) ? next() : res.status(401).json({ error: 'Chưa đăng nhập.' })));
+
+app.get('/api/state', (req, res) => res.json({ status, settings, groups, rides }));
+
+const BOOL_KEYS = ['enabled', 'autoMode', 'quote', 'newGroupsEnabled'];
+const RULE_KEYS = ['accept', 'scheduled', 'exclude'];
+const REPLY_KEYS = ['replyText', 'scheduledReplyText'];
+
+app.put('/api/settings', (req, res) => {
+  const body = req.body || {};
+  const next = { ...settings };
+  for (const k of BOOL_KEYS) if (typeof body[k] === 'boolean') next[k] = body[k];
+  for (const k of RULE_KEYS) if (typeof body[k] === 'string') next[k] = body[k].slice(0, 5000);
+  for (const k of REPLY_KEYS) {
+    if (typeof body[k] !== 'string') continue;
+    const v = body[k].trim().slice(0, 200);
+    if (!v) return res.status(400).json({ error: 'Nội dung trả lời không được để trống.' });
+    next[k] = v;
+  }
+  if (body.delayMs !== undefined) {
+    const d = Number(body.delayMs);
+    if (!Number.isFinite(d) || d < 0 || d > 60_000) return res.status(400).json({ error: 'Độ trễ phải từ 0 đến 60000 mili giây.' });
+    next.delayMs = Math.round(d);
+  }
+  settings = next;
+  writeJson('settings.json', settings);
+  broadcast({ type: 'settings', settings });
+  res.json({ ok: true });
+});
+
+app.put('/api/groups', (req, res) => {
+  const { id, enabled } = req.body || {};
+  if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'Thiếu trạng thái bật/tắt.' });
+  if (id === undefined) {
+    for (const g of Object.values(groups)) g.enabled = enabled;
+  } else if (Object.hasOwn(groups, id)) {
+    groups[id].enabled = enabled;
+  } else {
+    return res.status(404).json({ error: 'Không tìm thấy nhóm.' });
+  }
+  writeJson('groups.json', groups);
+  broadcast({ type: 'groups', groups });
+  res.json({ ok: true });
+});
+
+app.post('/api/groups/refresh', async (req, res) => {
+  if (!api) return res.status(409).json({ error: 'Chưa kết nối Zalo.' });
+  try {
+    await refreshGroups(generation);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(502).json({ error: `Không tải được danh sách nhóm: ${errText(e)}` });
+  }
+});
+
+app.post('/api/rides/:id/accept', async (req, res) => {
+  const ride = rides.find((r) => r.id === req.params.id);
+  const src = pending.get(req.params.id);
+  if (!ride || !src || ride.status !== 'pending') return res.status(409).json({ error: 'Cuốc này không còn chờ nhận.' });
+  pending.delete(ride.id);
+  updateRide(ride.id, { status: 'sending', statusText: 'Đang gửi…' });
+  await sendReply(ride, src, 'Đã nhận');
+  res.json({ ok: ride.status === 'accepted', statusText: ride.statusText });
+});
+
+app.post('/api/rides/:id/skip', (req, res) => {
+  const ride = rides.find((r) => r.id === req.params.id);
+  if (!ride || ride.status !== 'pending') return res.status(409).json({ error: 'Cuốc này không còn chờ nhận.' });
+  pending.delete(ride.id);
+  updateRide(ride.id, { status: 'skipped', statusText: 'Đã bỏ qua' });
+  res.json({ ok: true });
+});
+
+app.delete('/api/rides', (req, res) => {
+  rides = [];
+  pending.clear();
+  saveRidesSoon();
+  broadcast({ type: 'rides', rides });
+  res.json({ ok: true });
+});
+
+app.post('/api/zalo/login', (req, res) => {
+  loginQr();
+  res.json({ ok: true });
+});
+
+app.post('/api/zalo/reconnect', async (req, res) => {
+  if (['qr', 'scanned', 'connecting'].includes(status.state)) return res.json({ ok: true });
+  res.json({ ok: await loginSaved() });
+});
+
+app.post('/api/zalo/logout', (req, res) => {
+  logout();
+  res.json({ ok: true });
+});
+
+app.get('/keyword.js', (req, res) => res.sendFile(path.join(ROOT, 'lib', 'keyword.js')));
+app.use(express.static(path.join(ROOT, 'public')));
+// Đường dẫn lạ (ví dụ /login do trình duyệt nhớ từ ứng dụng khác) thì đưa về trang chính.
+app.use((req, res) => (req.method === 'GET' ? res.redirect('/') : res.status(404).json({ error: 'Không tìm thấy.' })));
+
+const server = http.createServer(app);
+server.on('upgrade', (req, socket, head) => {
+  // Chỉ nhận kết nối WebSocket từ chính trang này và đã đăng nhập.
+  const origin = req.headers.origin;
+  let sameOrigin = false;
+  try {
+    sameOrigin = !origin || new URL(origin).host === req.headers.host;
+  } catch { /* origin không hợp lệ */ }
+  if (req.url !== '/ws' || !sameOrigin || !isAuthed(req)) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: 'state', status, settings, groups, rides })));
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`MT BắtCuốc đang chạy tại http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+  loginSaved();
+});
+
+function shutdown() {
+  if (ridesTimer) writeJson('rides.json', rides);
+  detach();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
