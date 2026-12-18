@@ -397,7 +397,7 @@ export class Tenant {
       rule: result.rule,
       scheduled: result.kind === 'SCHEDULED',
       status: s.autoMode ? 'sending' : 'pending',
-      statusText: s.autoMode ? 'Đang gửi…' : 'Chờ bạn bấm Nhận',
+      statusText: s.autoMode ? 'Đang gửi…' : 'Chờ bạn chọn Nhận cuốc hoặc Không nhận',
     };
     this.rides.unshift(ride);
     for (const old of this.rides.splice(MAX_RIDES)) this.pending.delete(old.id);
@@ -431,8 +431,8 @@ export class Tenant {
     const ride = this.rides.find((r) => r.id === id);
     if (!ride || ride.status !== 'pending') return { ok: false, gone: true, text: NOT_PENDING };
     this.pending.delete(id);
-    this.updateRide(id, { status: 'skipped', statusText: 'Đã bỏ qua' });
-    return { ok: true, text: 'Đã bỏ qua' };
+    this.updateRide(id, { status: 'skipped', statusText: 'Không nhận' });
+    return { ok: true, text: 'Không nhận' };
   }
 
   clearRides() {
@@ -457,18 +457,20 @@ export class Tenant {
   }
 
   async pushOne(sub, payload) {
-    const opts = { TTL: 120, urgency: 'high', timeout: 10_000 };
-    try {
-      await webpush.sendNotification(sub, payload, opts);
-    } catch (e) {
-      if (e?.statusCode === 404 || e?.statusCode === 410) {
-        this.pushRemove(sub.endpoint); // trình duyệt đã hủy đăng ký
-        return false;
+    const opts = { TTL: 120, urgency: 'high', timeout: 6_000 };
+    // Đường truyền tới dịch vụ đẩy đôi khi chập chờn: lỗi mạng thì thử lại, tối đa 3 lần.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await webpush.sendNotification(sub, payload, opts);
+        return true;
+      } catch (e) {
+        if (e?.statusCode === 404 || e?.statusCode === 410) {
+          this.pushRemove(sub.endpoint); // trình duyệt đã hủy đăng ký
+          return false;
+        }
+        if (e?.statusCode || attempt >= 3) throw e;
       }
-      if (e?.statusCode) throw e;
-      await webpush.sendNotification(sub, payload, opts); // lỗi mạng: thử lại một lần
     }
-    return true;
   }
 
   /** Đẩy tới mọi trình duyệt người dùng đã đăng ký; trả về số lượt gửi thành công. */
@@ -534,7 +536,7 @@ export class Tenant {
     return {
       inline_keyboard: [[
         { text: '✅ NHẬN CUỐC', callback_data: `a:${ride.id}` },
-        { text: 'Bỏ qua', callback_data: `s:${ride.id}` },
+        { text: 'Không nhận', callback_data: `s:${ride.id}` },
       ]],
     };
   }
@@ -583,7 +585,7 @@ export class Tenant {
         const s = this.settings;
         await reply(
           `Zalo: ${this.status.state === 'connected' ? 'đã kết nối' : 'CHƯA kết nối'}\n` +
-          `Bắt cuốc: ${s.enabled ? 'đang bật' : 'đang tắt'} (${s.autoMode ? 'tự động nhận' : 'nhận một chạm'})\n` +
+          `Bắt cuốc: ${s.enabled ? 'đang bật' : 'đang tắt'} (${s.autoMode ? 'tự động nhận' : 'hỏi trước khi nhận'})\n` +
           `Cuốc đang chờ: ${waiting}`
         );
       }

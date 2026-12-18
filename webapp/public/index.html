@@ -22,6 +22,7 @@
     <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
     <label for="password">Mật khẩu</label>
     <input id="password" type="password" autocomplete="current-password" required>
+    <label class="check"><input type="checkbox" id="remember" checked> Ghi nhớ đăng nhập trên thiết bị này</label>
     <p id="login-error" class="error" hidden></p>
     <button class="btn" type="submit">Đăng nhập</button>
   </form>
@@ -54,11 +55,15 @@
     <section id="tab-rides">
       <div class="card switches">
         <label class="switch"><input type="checkbox" id="enabled"><span><b>Bật bắt cuốc</b><small>Quét tin nhắn mới trong các nhóm đã bật</small></span></label>
-        <label class="switch"><input type="checkbox" id="autoMode"><span><b>Tự động nhận</b><small>Trả lời ngay khi tin khớp từ khóa, không cần bấm</small></span></label>
         <label class="switch"><input type="checkbox" id="push"><span><b>Thông báo đẩy</b><small id="push-note">Báo cuốc mới trên thiết bị này kể cả khi đã đóng trang</small></span></label>
         <label class="switch"><input type="checkbox" id="sound"><span><b>Chuông báo</b><small>Kêu khi có cuốc mới (chỉ trên trình duyệt này)</small></span></label>
         <label class="switch"><input type="checkbox" id="voice"><span><b>Đọc cuốc bằng giọng nói</b><small>Cần trình duyệt có giọng tiếng Việt</small></span></label>
       </div>
+      <fieldset class="card mode">
+        <legend>Khi có cuốc khớp từ khóa</legend>
+        <label class="switch"><input type="radio" name="mode" id="mode-ask" value="ask"><span><b>Hỏi tôi: Nhận cuốc hoặc Không nhận</b><small>Gửi thông báo, bạn bấm NHẬN CUỐC thì hệ thống mới trả lời trong nhóm</small></span></label>
+        <label class="switch"><input type="radio" name="mode" id="mode-auto" value="auto"><span><b>Tự động nhận</b><small>Trả lời ngay trong nhóm, không cần bấm; thông báo chỉ để bạn biết</small></span></label>
+      </fieldset>
       <p id="push-test-row" hidden><button id="push-test" class="btn ghost small" type="button">Gửi thông báo thử</button></p>
       <div class="row">
         <h2>Cuốc đã bắt</h2>
@@ -210,6 +215,16 @@
     </section>
   </main>
 </div>
+
+<dialog id="ride-dialog">
+  <p id="ride-meta" class="muted"></p>
+  <p id="ride-text" class="ride-text"></p>
+  <p id="ride-error" class="error" hidden></p>
+  <div class="ride-actions">
+    <button id="ride-accept" class="btn big" type="button">NHẬN CUỐC</button>
+    <button id="ride-skip" class="btn ghost big" type="button">Không nhận</button>
+  </div>
+</dialog>
 
 <dialog id="user-dialog">
   <form id="user-form">

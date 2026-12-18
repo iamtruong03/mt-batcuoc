@@ -140,6 +140,13 @@ select, input[type=date] {
 dialog { border: 0; border-radius: 16px; padding: 22px; width: min(440px, calc(100vw - 32px)); box-shadow: 0 20px 60px rgba(0, 0, 0, .3); }
 dialog::backdrop { background: rgba(20, 32, 27, .5); }
 
+/* Chế độ nhận cuốc & hộp hỏi nhận cuốc */
+fieldset.mode { display: grid; gap: 14px; min-width: 0; }
+fieldset.mode legend { font-weight: 700; padding: 0 6px; }
+.ride-text { font-size: 1.2rem; font-weight: 600; margin: 6px 0 16px; word-break: break-word; white-space: pre-wrap; }
+.ride-actions { display: grid; gap: 10px; }
+.ride-actions .btn { width: 100%; }
+
 /* Telegram */
 .code { font-size: 2rem; font-weight: 800; letter-spacing: .25em; color: var(--green-dark); margin: 6px 0 14px; }
 ol.muted { padding-left: 20px; }

@@ -21,7 +21,8 @@ const HOST = process.env.HOST || '127.0.0.1'; // đặt HOST=0.0.0.0 khi chạy 
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
 const USERS_DIR = path.join(DATA_DIR, 'users');
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
-const SESSION_MS = 7 * 24 * 3600 * 1000;
+const SESSION_MS = 12 * 3600 * 1000; // phiên thường: tối đa 12 giờ, mất khi đóng trình duyệt
+const REMEMBER_MS = 30 * 24 * 3600 * 1000; // có chọn "Ghi nhớ đăng nhập": 30 ngày
 const MAX_USERS = 500;
 
 fs.mkdirSync(USERS_DIR, { recursive: true });
@@ -157,8 +158,27 @@ if (!vapid?.publicKey || !vapid?.privateKey) {
   vapid = webpush.generateVAPIDKeys();
   writeJson(dataFile('vapid.json'), vapid);
 }
-// Apple yêu cầu VAPID_SUBJECT là địa chỉ liên hệ thật (mailto: hoặc https://) khi dùng trên iPhone.
-webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@mt-batcuoc.invalid', vapid.publicKey, vapid.privateKey);
+// "Subject" là địa chỉ liên hệ gửi kèm mỗi thông báo đẩy. Apple (iPhone) từ chối địa chỉ không có thật
+// (lỗi 403 BadJwtToken), nên nếu không đặt VAPID_SUBJECT thì dùng chính địa chỉ HTTPS của trang,
+// ghi nhận ở lần đầu có trình duyệt đăng ký qua HTTPS.
+function applyVapid() {
+  webpush.setVapidDetails(process.env.VAPID_SUBJECT || vapid.subject || 'mailto:admin@mt-batcuoc.invalid', vapid.publicKey, vapid.privateKey);
+}
+applyVapid();
+
+function learnVapidSubject(origin) {
+  if (process.env.VAPID_SUBJECT || vapid.subject || typeof origin !== 'string') return;
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return;
+  }
+  if (url.protocol !== 'https:' || url.hostname === 'localhost' || /^[\d.]+$/.test(url.hostname)) return;
+  vapid.subject = url.origin;
+  writeJson(dataFile('vapid.json'), vapid);
+  applyVapid();
+}
 
 /** @type {Map<string, Tenant>} */
 const tenants = new Map();
@@ -225,10 +245,16 @@ app.post('/api/login', (req, res) => {
   attempts.delete(req.ip);
   if (!isActive(user)) return res.status(403).json({ error: inactiveReason(user) });
 
+  // "Ghi nhớ đăng nhập": cookie lưu lâu dài trên thiết bị. Không chọn thì cookie mất khi đóng trình duyệt.
+  const remember = req.body?.remember === true;
+  const ttl = remember ? REMEMBER_MS : SESSION_MS;
   const sid = crypto.randomBytes(32).toString('base64url');
-  sessions.set(tokenHash(sid), { userId: user.id, exp: now + SESSION_MS });
+  sessions.set(tokenHash(sid), { userId: user.id, exp: now + ttl });
   saveSessionsSoon();
-  res.cookie('sid', sid, { httpOnly: true, sameSite: 'strict', secure: req.secure, maxAge: SESSION_MS, path: '/' });
+  res.cookie('sid', sid, {
+    httpOnly: true, sameSite: 'strict', secure: req.secure, path: '/',
+    ...(remember ? { maxAge: ttl } : {}),
+  });
   res.json({ ok: true });
 });
 
@@ -335,6 +361,7 @@ app.post('/api/push/subscribe', (req, res) => {
     typeof sub.keys?.p256dh === 'string' && sub.keys.p256dh.length <= 200 &&
     typeof sub.keys?.auth === 'string' && sub.keys.auth.length <= 100;
   if (!ok) return res.status(400).json({ error: 'Đăng ký thông báo không hợp lệ.' });
+  learnVapidSubject(req.headers.origin);
   // Một trình duyệt chỉ nhận thông báo của một tài khoản: gỡ khỏi các tài khoản khác trước.
   for (const t of tenants.values()) if (t !== req.tenant) t.pushRemove(sub.endpoint);
   req.tenant.pushAdd({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } });
@@ -348,9 +375,10 @@ app.post('/api/push/unsubscribe', (req, res) => {
 
 app.post('/api/push/test', async (req, res) => {
   if (!req.tenant.pushSubs.length) return res.status(409).json({ error: 'Chưa có trình duyệt nào bật thông báo đẩy.' });
+  const total = req.tenant.pushSubs.length;
   const sent = await req.tenant.pushSend({ id: 'test', title: 'MT BắtCuốc', body: 'Tin thử: thông báo đẩy đang hoạt động.' });
-  if (!sent) return res.status(502).json({ error: 'Không gửi được. Hãy tắt rồi bật lại công tắc Thông báo đẩy trên thiết bị này.' });
-  res.json({ ok: true, sent });
+  if (!sent) return res.status(502).json({ error: 'Không gửi được tới thiết bị nào. Hãy tắt rồi bật lại công tắc Thông báo đẩy trên thiết bị này.' });
+  res.json({ ok: true, sent, total });
 });
 
 app.put('/api/telegram', async (req, res) => {

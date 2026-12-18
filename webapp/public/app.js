@@ -43,7 +43,11 @@
     $('app-view').hidden = true;
     $('login-view').hidden = false;
     stopAdminRefresh();
-    $('username').focus();
+    // Điền sẵn tên đăng nhập đã nhớ; mật khẩu do trình quản lý mật khẩu của trình duyệt tự điền.
+    var saved = '';
+    try { saved = localStorage.getItem('mtbatcuoc.username') || ''; } catch (e) { /* chế độ riêng tư */ }
+    if (saved && !$('username').value) $('username').value = saved;
+    $(saved ? 'password' : 'username').focus();
   }
 
   function showApp() {
@@ -56,7 +60,13 @@
   $('login-form').addEventListener('submit', function (ev) {
     ev.preventDefault();
     $('login-error').hidden = true;
-    api('POST', '/api/login', { username: $('username').value, password: $('password').value }).then(function () {
+    var remember = $('remember').checked;
+    var username = $('username').value.trim();
+    api('POST', '/api/login', { username: username, password: $('password').value, remember: remember }).then(function () {
+      try {
+        if (remember) localStorage.setItem('mtbatcuoc.username', username);
+        else localStorage.removeItem('mtbatcuoc.username');
+      } catch (e) { /* chế độ riêng tư */ }
       $('password').value = '';
       showApp();
     }, function (e) {
@@ -97,6 +107,7 @@
         state.me = msg.me;
         renderMe();
         renderStatus(); renderSettings(true); renderGroups(); renderRides(); renderTelegram();
+        if (askOnLoad) { askRide(askOnLoad); askOnLoad = null; }
         break;
       case 'telegram': state.telegram = msg.telegram; renderTelegram(); break;
       case 'me': state.me = msg.me; renderMe(); break;
@@ -108,7 +119,12 @@
         var i = state.rides.findIndex(function (r) { return r.id === msg.ride.id; });
         if (i >= 0) state.rides[i] = msg.ride; else state.rides.unshift(msg.ride);
         renderRides();
-        if (msg.isNew) alertRide(msg.ride);
+        if (msg.isNew) {
+          alertRide(msg.ride);
+          if (msg.ride.status === 'pending') askRide(msg.ride.id);
+        } else if (askingId === msg.ride.id && msg.ride.status !== 'pending' && $('ride-dialog').open) {
+          $('ride-dialog').close(); // đã được xử lý ở nơi khác (thiết bị khác, Telegram…)
+        }
         break;
       }
     }
@@ -158,7 +174,9 @@
   // ------------------------------------------------------------ cài đặt
   function renderSettings(force) {
     var s = state.settings;
-    ['enabled', 'autoMode', 'quote', 'newGroupsEnabled'].forEach(function (k) { $(k).checked = !!s[k]; });
+    ['enabled', 'quote', 'newGroupsEnabled'].forEach(function (k) { $(k).checked = !!s[k]; });
+    $('mode-auto').checked = !!s.autoMode;
+    $('mode-ask').checked = !s.autoMode;
     // Không ghi đè lên nội dung người dùng đang gõ dở.
     if (force || !keywordsDirty) {
       KEYWORD_FIELDS.forEach(function (k) { $(k).value = s[k]; });
@@ -174,12 +192,14 @@
   $('enabled').addEventListener('change', function () { saveSetting({ enabled: this.checked }); });
   $('newGroupsEnabled').addEventListener('change', function () { saveSetting({ newGroupsEnabled: this.checked }); });
   $('quote').addEventListener('change', function () { saveSetting({ quote: this.checked }); });
-  $('autoMode').addEventListener('change', function () {
-    if (this.checked && !confirm('Bật tự động nhận? Hệ thống sẽ tự trả lời trong nhóm mỗi khi có tin khớp từ khóa.')) {
-      this.checked = false;
+  $('mode-ask').addEventListener('change', function () { if (this.checked) saveSetting({ autoMode: false }); });
+  $('mode-auto').addEventListener('change', function () {
+    if (!this.checked) return;
+    if (!confirm('Bật tự động nhận? Hệ thống sẽ tự trả lời trong nhóm mỗi khi có tin khớp từ khóa.')) {
+      $('mode-ask').checked = true;
       return;
     }
-    saveSetting({ autoMode: this.checked });
+    saveSetting({ autoMode: true });
   });
 
   KEYWORD_FIELDS.forEach(function (k) {
@@ -283,7 +303,7 @@
           accept.disabled = true;
           api('POST', '/api/rides/' + r.id + '/accept').catch(fail);
         });
-        var skip = el('button', 'btn ghost', 'Bỏ qua');
+        var skip = el('button', 'btn ghost', 'Không nhận');
         skip.type = 'button';
         skip.addEventListener('click', function () { api('POST', '/api/rides/' + r.id + '/skip').catch(fail); });
         actions.appendChild(accept);
@@ -300,6 +320,48 @@
   $('clear-rides').addEventListener('click', function () {
     if (confirm('Xóa toàn bộ lịch sử cuốc?')) api('DELETE', '/api/rides').catch(fail);
   });
+
+  // ------------------------------------------------------------ hộp hỏi "Nhận cuốc / Không nhận"
+  // Hiện khi có cuốc mới đang chờ lúc ứng dụng đang mở, hoặc khi chạm vào thông báo đẩy.
+  var askingId = null;
+  var askOnLoad = null;
+  try {
+    askOnLoad = new URLSearchParams(location.search).get('ride');
+    if (askOnLoad) history.replaceState(null, '', '/');
+  } catch (e) { /* trình duyệt cũ */ }
+
+  function askRide(id) {
+    var ride = state.rides.filter(function (r) { return r.id === id; })[0];
+    if (!ride || ride.status !== 'pending') return;
+    askingId = id;
+    $('ride-meta').textContent = 'Cuốc mới • ' + ride.group + (ride.scheduled ? ' • hẹn giờ' : '');
+    $('ride-text').textContent = (ride.sender ? ride.sender + ': ' : '') + ride.text;
+    $('ride-error').hidden = true;
+    $('ride-accept').disabled = false;
+    $('ride-skip').disabled = false;
+    if (!$('ride-dialog').open) $('ride-dialog').showModal();
+  }
+
+  function answerRide(action) {
+    $('ride-accept').disabled = true;
+    $('ride-skip').disabled = true;
+    api('POST', '/api/rides/' + askingId + '/' + action).then(function () {
+      $('ride-dialog').close();
+    }, function (e) {
+      $('ride-error').textContent = e.message;
+      $('ride-error').hidden = false;
+      $('ride-skip').disabled = false;
+    });
+  }
+
+  $('ride-accept').addEventListener('click', function () { answerRide('accept'); });
+  $('ride-skip').addEventListener('click', function () { answerRide('skip'); });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', function (ev) {
+      if (ev.data && ev.data.type === 'ask-ride') askRide(ev.data.id);
+    });
+  }
 
   // ------------------------------------------------------------ chuông và giọng đọc (lưu theo trình duyệt)
   var audioCtx = null;
@@ -413,7 +475,11 @@
   });
 
   $('push-test').addEventListener('click', function () {
-    api('POST', '/api/push/test').then(function () { pushNote('Đã gửi thông báo thử.'); }, function (e) { pushNote(e.message); });
+    api('POST', '/api/push/test').then(function (r) {
+      pushNote(r.sent < r.total
+        ? 'Chỉ gửi được tới ' + r.sent + '/' + r.total + ' thiết bị đã bật thông báo. Nếu thiết bị này không nhận được, hãy tắt rồi bật lại công tắc.'
+        : 'Đã gửi thông báo thử tới ' + r.sent + ' thiết bị.');
+    }, function (e) { pushNote(e.message); });
   });
 
   // ------------------------------------------------------------ Telegram
@@ -550,7 +616,7 @@
       var z = ZALO_BADGE[u.zalo.state] || [u.zalo.state, ''];
       cell(row, [badge(z[0], z[1]), el('small', '', u.zalo.account)]);
       cell(row, [
-        u.enabled ? badge(u.autoMode ? 'Tự động' : 'Một chạm', 'ok') : badge('Tắt'),
+        u.enabled ? badge(u.autoMode ? 'Tự động' : 'Hỏi trước', 'ok') : badge('Tắt'),
         el('small', '', u.groupsOn + ' nhóm đang bật')
       ]);
       cell(row, [String(u.rides), el('small', '', u.lastRide ? 'Gần nhất: ' + time(u.lastRide) : 'Chưa có')]);
