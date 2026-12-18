@@ -2,7 +2,7 @@
   'use strict';
 
   var $ = function (id) { return document.getElementById(id); };
-  var state = { status: null, settings: null, groups: {}, rides: [], telegram: null };
+  var state = { status: null, settings: null, groups: {}, rides: [], telegram: null, me: null };
   var ws = null;
   var keywordsDirty = false;
   var KEYWORD_FIELDS = ['accept', 'scheduled', 'exclude', 'replyText', 'scheduledReplyText', 'delayMs'];
@@ -42,7 +42,8 @@
     if (ws) { ws.onclose = null; ws.close(); ws = null; }
     $('app-view').hidden = true;
     $('login-view').hidden = false;
-    $('password').focus();
+    stopAdminRefresh();
+    $('username').focus();
   }
 
   function showApp() {
@@ -55,7 +56,7 @@
   $('login-form').addEventListener('submit', function (ev) {
     ev.preventDefault();
     $('login-error').hidden = true;
-    api('POST', '/api/login', { password: $('password').value }).then(function () {
+    api('POST', '/api/login', { username: $('username').value, password: $('password').value }).then(function () {
       $('password').value = '';
       showApp();
     }, function (e) {
@@ -65,7 +66,9 @@
   });
 
   $('logout').addEventListener('click', function () {
-    api('POST', '/api/logout').then(showLogin, showLogin);
+    // Tắt thông báo đẩy trên thiết bị này trước khi thoát, để người dùng sau không nhận cuốc của tài khoản này.
+    var off = swReady ? disablePush().then(function () { setPushUi(false); }).catch(function () {}) : Promise.resolve();
+    off.then(function () { return api('POST', '/api/logout'); }).then(showLogin, showLogin);
   });
 
   // ------------------------------------------------------------ kết nối trực tiếp
@@ -91,9 +94,12 @@
       case 'state':
         state.status = msg.status; state.settings = msg.settings; state.groups = msg.groups; state.rides = msg.rides;
         state.telegram = msg.telegram;
+        state.me = msg.me;
+        renderMe();
         renderStatus(); renderSettings(true); renderGroups(); renderRides(); renderTelegram();
         break;
       case 'telegram': state.telegram = msg.telegram; renderTelegram(); break;
+      case 'me': state.me = msg.me; renderMe(); break;
       case 'status': state.status = msg.status; renderStatus(); break;
       case 'settings': state.settings = msg.settings; renderSettings(false); break;
       case 'groups': state.groups = msg.groups; renderGroups(); break;
@@ -450,12 +456,182 @@
     api('DELETE', '/api/telegram').then(function () { $('tg-note').textContent = ''; }, fail);
   });
 
+  // ------------------------------------------------------------ tài khoản của mình
+  var ROLE = { admin: 'Quản trị viên', user: 'Người dùng' };
+
+  function day(ms) { return new Date(ms).toLocaleDateString('vi-VN'); }
+
+  function renderMe() {
+    var me = state.me;
+    if (!me) return;
+    $('me-name').textContent = me.name;
+    $('acc-username').textContent = me.username;
+    $('acc-name').textContent = me.name;
+    $('acc-role').textContent = ROLE[me.role] || me.role;
+    $('acc-expiry').textContent = me.expiresAt ? 'Đến hết ngày ' + day(me.expiresAt) : 'Không giới hạn';
+    var isAdmin = me.role === 'admin';
+    $('tab-btn-admin').hidden = !isAdmin;
+    if (!isAdmin && !$('tab-admin').hidden) showTab('rides');
+  }
+
+  $('password-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    if ($('pw-next').value !== $('pw-again').value) { $('pw-note').textContent = 'Hai lần nhập mật khẩu mới không khớp.'; return; }
+    api('POST', '/api/me/password', { current: $('pw-current').value, next: $('pw-next').value }).then(function () {
+      $('password-form').reset();
+      $('pw-note').textContent = 'Đã đổi mật khẩu. Các thiết bị khác đã bị đăng xuất.';
+    }, function (e) { $('pw-note').textContent = e.message; });
+  });
+
+  // ------------------------------------------------------------ quản trị
+  var adminUsers = [];
+  var adminTimer = null;
+  var editingId = null; // null = đang tạo mới
+
+  function adminError(text) {
+    $('admin-note').textContent = text || '';
+    $('admin-note').hidden = !text;
+  }
+
+  function loadUsers() {
+    return api('GET', '/api/admin/users').then(function (d) {
+      adminUsers = d.users;
+      adminError('');
+      renderUsers();
+    }, function (e) { adminError(e.message); });
+  }
+
+  function startAdminRefresh() {
+    loadUsers();
+    stopAdminRefresh();
+    adminTimer = setInterval(loadUsers, 15000);
+  }
+
+  function stopAdminRefresh() {
+    clearInterval(adminTimer);
+    adminTimer = null;
+  }
+
+  function badge(text, kind) { return el('span', 'badge ' + (kind || ''), text); }
+
+  function cell(row, nodes) {
+    var td = el('td');
+    [].concat(nodes).forEach(function (n) { td.appendChild(typeof n === 'string' ? document.createTextNode(n) : n); });
+    row.appendChild(td);
+    return td;
+  }
+
+  function button(text, cls, onClick) {
+    var b = el('button', 'btn small ' + cls, text);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  var ZALO_BADGE = {
+    connected: ['Đã kết nối', 'ok'], connecting: ['Đang kết nối', 'warn'], qr: ['Chờ quét QR', 'warn'],
+    scanned: ['Chờ xác nhận', 'warn'], disconnected: ['Mất kết nối', 'bad'], logged_out: ['Chưa đăng nhập', '']
+  };
+
+  function renderUsers() {
+    var box = $('users');
+    box.textContent = '';
+    var online = adminUsers.filter(function (u) { return u.zalo.state === 'connected'; }).length;
+    $('admin-summary').textContent = adminUsers.length + ' tài khoản • ' + online + ' đang kết nối Zalo';
+
+    adminUsers.forEach(function (u) {
+      var row = el('tr');
+      var mine = state.me && u.id === state.me.id;
+
+      cell(row, [el('b', '', u.username + (mine ? ' (bạn)' : '')), el('small', '', u.name + ' • ' + (ROLE[u.role] || u.role))]);
+      cell(row, u.disabled ? badge('Đã khóa', 'bad') : u.expired ? badge('Hết hạn', 'bad') : badge('Hoạt động', 'ok'));
+      cell(row, u.expiresAt ? day(u.expiresAt) : 'Không giới hạn');
+
+      var z = ZALO_BADGE[u.zalo.state] || [u.zalo.state, ''];
+      cell(row, [badge(z[0], z[1]), el('small', '', u.zalo.account)]);
+      cell(row, [
+        u.enabled ? badge(u.autoMode ? 'Tự động' : 'Một chạm', 'ok') : badge('Tắt'),
+        el('small', '', u.groupsOn + ' nhóm đang bật')
+      ]);
+      cell(row, [String(u.rides), el('small', '', u.lastRide ? 'Gần nhất: ' + time(u.lastRide) : 'Chưa có')]);
+
+      var acts = cell(row, [
+        button('Sửa', 'ghost', function () { openUser(u); }),
+        button(u.disabled ? 'Mở khóa' : 'Khóa', 'ghost', function () {
+          if (!u.disabled && !confirm('Khóa tài khoản "' + u.username + '"? Việc bắt cuốc của tài khoản này sẽ dừng ngay.')) return;
+          api('PATCH', '/api/admin/users/' + u.id, { disabled: !u.disabled }).then(loadUsers, function (e) { adminError(e.message); });
+        }),
+        button('Xóa', 'ghost danger', function () {
+          if (!confirm('Xóa hẳn tài khoản "' + u.username + '" cùng toàn bộ dữ liệu (phiên Zalo, từ khóa, lịch sử)? Không khôi phục được.')) return;
+          api('DELETE', '/api/admin/users/' + u.id).then(loadUsers, function (e) { adminError(e.message); });
+        })
+      ]);
+      acts.className = 'acts';
+      box.appendChild(row);
+    });
+  }
+
+  function dateValue(ms) {
+    var d = new Date(ms);
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+
+  function openUser(u) {
+    editingId = u ? u.id : null;
+    $('user-title').textContent = u ? 'Sửa tài khoản ' + u.username : 'Thêm tài khoản';
+    $('u-username').value = u ? u.username : '';
+    $('u-username').disabled = !!u;
+    $('u-name').value = u ? u.name : '';
+    $('u-role').value = u ? u.role : 'user';
+    $('u-expiry').value = u && u.expiresAt ? dateValue(u.expiresAt) : '';
+    $('u-password').value = '';
+    $('u-password-hint').textContent = u ? '– để trống nếu không đổi' : '– ít nhất 8 ký tự';
+    $('user-error').hidden = true;
+    $('user-dialog').showModal();
+  }
+
+  $('user-add').addEventListener('click', function () { openUser(null); });
+  $('user-cancel').addEventListener('click', function () { $('user-dialog').close(); });
+
+  $('user-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var expiry = $('u-expiry').value;
+    var body = {
+      name: $('u-name').value,
+      role: $('u-role').value,
+      // Hạn dùng tính đến hết ngày được chọn (theo giờ của trình duyệt).
+      expiresAt: expiry ? new Date(expiry + 'T23:59:59').getTime() : null,
+      password: $('u-password').value
+    };
+    var req;
+    if (editingId) {
+      req = api('PATCH', '/api/admin/users/' + editingId, body);
+    } else {
+      body.username = $('u-username').value;
+      req = api('POST', '/api/admin/users', body);
+    }
+    req.then(function () {
+      $('user-dialog').close();
+      loadUsers();
+    }, function (e) {
+      $('user-error').textContent = e.message;
+      $('user-error').hidden = false;
+    });
+  });
+
   // ------------------------------------------------------------ tab
+  function showTab(name) {
+    Array.prototype.forEach.call($('tabs').querySelectorAll('button[data-tab]'), function (b) {
+      b.classList.toggle('active', b.dataset.tab === name);
+      $('tab-' + b.dataset.tab).hidden = b.dataset.tab !== name;
+    });
+    if (name === 'admin') startAdminRefresh(); else stopAdminRefresh();
+  }
+
   $('tabs').addEventListener('click', function (ev) {
     var btn = ev.target.closest('button[data-tab]');
-    if (!btn) return;
-    Array.prototype.forEach.call($('tabs').children, function (b) { b.classList.toggle('active', b === btn); });
-    ['rides', 'keywords', 'groups', 'zalo', 'telegram'].forEach(function (t) { $('tab-' + t).hidden = t !== btn.dataset.tab; });
+    if (btn) showTab(btn.dataset.tab);
   });
 
   // ------------------------------------------------------------ khởi động

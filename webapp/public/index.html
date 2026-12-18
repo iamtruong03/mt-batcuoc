@@ -17,7 +17,9 @@
   <form id="login-form" class="card login">
     <img class="logo big" src="logo.svg" alt="">
     <h1>MT BắtCuốc</h1>
-    <p class="muted">Nhập mật khẩu trang điều khiển.</p>
+    <p class="muted">Đăng nhập để vào bảng điều khiển.</p>
+    <label for="username">Tên đăng nhập</label>
+    <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
     <label for="password">Mật khẩu</label>
     <input id="password" type="password" autocomplete="current-password" required>
     <p id="login-error" class="error" hidden></p>
@@ -31,7 +33,8 @@
       <img class="logo" src="logo.svg" alt="">
       <strong class="brand">MT BắtCuốc</strong>
       <span id="pill" class="pill">…</span>
-      <button id="logout" class="btn ghost small push" type="button">Thoát</button>
+      <span id="me-name" class="me push"></span>
+      <button id="logout" class="btn ghost small" type="button">Thoát</button>
     </div>
     <nav class="wrap tabs" id="tabs">
       <button type="button" data-tab="rides" class="active">Cuốc <span id="pending-count" class="count" hidden></span></button>
@@ -39,6 +42,8 @@
       <button type="button" data-tab="groups">Nhóm</button>
       <button type="button" data-tab="zalo">Zalo</button>
       <button type="button" data-tab="telegram">Telegram</button>
+      <button type="button" data-tab="account">Tài khoản</button>
+      <button type="button" data-tab="admin" id="tab-btn-admin" hidden>Quản trị</button>
     </nav>
   </header>
 
@@ -156,8 +161,79 @@
         <p id="tg-note" class="muted"></p>
       </div>
     </section>
+    <!-- TÀI KHOẢN -->
+    <section id="tab-account" hidden>
+      <div class="two">
+        <div class="card">
+          <h2>Tài khoản của bạn</h2>
+          <dl class="info">
+            <dt>Tên đăng nhập</dt><dd id="acc-username"></dd>
+            <dt>Tên hiển thị</dt><dd id="acc-name"></dd>
+            <dt>Vai trò</dt><dd id="acc-role"></dd>
+            <dt>Hạn dùng</dt><dd id="acc-expiry"></dd>
+          </dl>
+        </div>
+        <form id="password-form" class="card">
+          <h2>Đổi mật khẩu</h2>
+          <label for="pw-current">Mật khẩu hiện tại</label>
+          <input id="pw-current" type="password" autocomplete="current-password" required>
+          <label for="pw-next">Mật khẩu mới <small class="muted">– ít nhất 8 ký tự</small></label>
+          <input id="pw-next" type="password" autocomplete="new-password" minlength="8" required>
+          <label for="pw-again">Nhập lại mật khẩu mới</label>
+          <input id="pw-again" type="password" autocomplete="new-password" minlength="8" required>
+          <div class="row">
+            <button class="btn" type="submit">Đổi mật khẩu</button>
+            <span id="pw-note" class="muted"></span>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- QUẢN TRỊ -->
+    <section id="tab-admin" hidden>
+      <div class="card">
+        <div class="row wrap-row">
+          <h2>Quản lý tài khoản</h2>
+          <button id="user-add" class="btn small push" type="button">Thêm tài khoản</button>
+        </div>
+        <p id="admin-summary" class="muted"></p>
+        <p id="admin-note" class="error" hidden></p>
+        <div class="table-wrap">
+          <table class="users">
+            <thead>
+              <tr><th>Tài khoản</th><th>Trạng thái</th><th>Hạn dùng</th><th>Zalo</th><th>Bắt cuốc</th><th>Cuốc</th><th></th></tr>
+            </thead>
+            <tbody id="users"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
+
+<dialog id="user-dialog">
+  <form id="user-form">
+    <h2 id="user-title"></h2>
+    <label for="u-username">Tên đăng nhập</label>
+    <input id="u-username" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32">
+    <label for="u-name">Tên hiển thị</label>
+    <input id="u-name" type="text" autocomplete="off" maxlength="80">
+    <label for="u-role">Vai trò</label>
+    <select id="u-role">
+      <option value="user">Người dùng</option>
+      <option value="admin">Quản trị viên</option>
+    </select>
+    <label for="u-expiry">Hạn dùng <small class="muted">– để trống là không giới hạn</small></label>
+    <input id="u-expiry" type="date">
+    <label for="u-password">Mật khẩu <small id="u-password-hint" class="muted"></small></label>
+    <input id="u-password" type="text" autocomplete="off" maxlength="200">
+    <p id="user-error" class="error" hidden></p>
+    <div class="row">
+      <button class="btn" type="submit">Lưu</button>
+      <button id="user-cancel" class="btn ghost" type="button">Hủy</button>
+    </div>
+  </form>
+</dialog>
 
 <script src="keyword.js"></script>
 <script src="app.js"></script>

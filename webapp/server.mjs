@@ -1,5 +1,8 @@
-// MT BắtCuốc – hệ thống bắt cuốc trên nền web.
+// MT BắtCuốc – hệ thống bắt cuốc trên nền web, nhiều tài khoản.
 // Chạy: npm start   (xem biến môi trường ở phần CẤU HÌNH bên dưới)
+//
+// server.mjs lo phần web: tài khoản, phiên đăng nhập, quản trị, API.
+// Toàn bộ phần bắt cuốc của từng người dùng nằm trong lib/tenant.mjs.
 
 import express from 'express';
 import http from 'node:http';
@@ -7,544 +10,186 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
 import { WebSocketServer } from 'ws';
 import * as webpush from 'web-push';
-import { Zalo, ThreadType, LoginQRCallbackEventType, CloseReason } from 'zca-js';
-
-const require = createRequire(import.meta.url);
-const { evaluate } = require('./lib/keyword.js');
+import { Tenant, readJson, writeJson, errText } from './lib/tenant.mjs';
 
 // ---------------------------------------------------------------- CẤU HÌNH
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1'; // đặt HOST=0.0.0.0 khi chạy sau reverse proxy HTTPS
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
+const USERS_DIR = path.join(DATA_DIR, 'users');
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
-const MAX_RIDES = 300;
-const STALE_MS = 60_000; // bỏ qua tin cũ hơn mức này (tránh nhận nhầm sau khi kết nối lại)
 const SESSION_MS = 7 * 24 * 3600 * 1000;
+const MAX_USERS = 500;
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(USERS_DIR, { recursive: true });
+const dataFile = (name) => path.join(DATA_DIR, name);
 
-// ---------------------------------------------------------------- LƯU TRỮ
-function readJson(name, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(DATA_DIR, name), 'utf8'));
-  } catch {
-    return fallback;
-  }
+// ---------------------------------------------------------------- TÀI KHOẢN
+/**
+ * @typedef {{id: string, username: string, name: string, role: 'admin'|'user', passHash: string,
+ *            disabled: boolean, expiresAt: number|null, createdAt: number}} User
+ */
+/** @type {User[]} */
+let users = readJson(dataFile('users.json'), []);
+
+function saveUsers() {
+  writeJson(dataFile('users.json'), users);
 }
 
-function writeJson(name, value) {
-  const file = path.join(DATA_DIR, name);
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  return `${salt.toString('hex')}:${crypto.scryptSync(password, salt, 64).toString('hex')}`;
 }
 
-const DEFAULT_SETTINGS = {
-  enabled: false,
-  autoMode: false,
-  quote: true,
-  newGroupsEnabled: true,
-  replyText: 'nhận',
-  scheduledReplyText: 'nhận',
-  delayMs: 0,
-  accept: '',
-  scheduled: '',
-  exclude: '',
-};
-
-let settings = { ...DEFAULT_SETTINGS, ...readJson('settings.json', {}) };
-/** @type {Record<string, {name: string, enabled: boolean}>} */
-let groups = readJson('groups.json', {});
-let rides = readJson('rides.json', []).map((r) =>
-  r.status === 'pending' || r.status === 'sending'
-    ? { ...r, status: 'expired', statusText: 'Hết hạn (máy chủ đã khởi động lại)' }
-    : r
-);
-
-let ridesTimer = null;
-function saveRidesSoon() {
-  if (ridesTimer) return;
-  ridesTimer = setTimeout(() => {
-    ridesTimer = null;
-    writeJson('rides.json', rides);
-  }, 500);
+function checkPassword(password, stored) {
+  const [saltHex, hashHex] = String(stored).split(':');
+  const expected = Buffer.from(hashHex || '', 'hex');
+  const actual = crypto.scryptSync(String(password), Buffer.from(saltHex || '', 'hex'), 64);
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
-// Mật khẩu trang điều khiển: lấy từ ADMIN_PASSWORD, nếu không có thì tự sinh và lưu lại.
-let adminPassword = process.env.ADMIN_PASSWORD;
-if (!adminPassword) {
-  const cfg = readJson('admin.json', null);
-  if (cfg?.password) adminPassword = cfg.password;
-  else {
-    adminPassword = crypto.randomBytes(9).toString('base64url');
-    writeJson('admin.json', { password: adminPassword });
-  }
-  console.log(`Mật khẩu trang điều khiển: ${adminPassword}  (đổi bằng biến ADMIN_PASSWORD)`);
+// Để thời gian trả lời không lộ tên tài khoản có tồn tại hay không.
+const DUMMY_HASH = hashPassword(crypto.randomBytes(8).toString('hex'));
+
+const isExpired = (u) => u.expiresAt !== null && u.expiresAt <= Date.now();
+const isActive = (u) => !u.disabled && !isExpired(u);
+
+function publicUser(u) {
+  return { id: u.id, username: u.username, name: u.name, role: u.role, disabled: u.disabled, expiresAt: u.expiresAt, createdAt: u.createdAt };
 }
 
-// ---------------------------------------------------------------- PHÁT TRẠNG THÁI
-const wss = new WebSocketServer({ noServer: true });
-
-function broadcast(msg) {
-  const data = JSON.stringify(msg);
-  for (const client of wss.clients) if (client.readyState === 1) client.send(data);
+function validUsername(v) {
+  return typeof v === 'string' && /^[a-z0-9._-]{3,32}$/.test(v);
 }
 
-const status = { state: 'logged_out', qr: null, account: null, message: '' };
-
-function setStatus(patch) {
-  Object.assign(status, patch);
-  broadcast({ type: 'status', status });
+function validPassword(v) {
+  return typeof v === 'string' && v.length >= 8 && v.length <= 200;
 }
 
-// ---------------------------------------------------------------- ZALO
-const zalo = new Zalo({ selfListen: false, checkUpdate: false, logging: false });
-let api = null;
-let generation = 0; // tăng mỗi lần đổi phiên để bỏ qua sự kiện của phiên cũ
-let qrActions = null;
-let qrCancelled = false;
-const pending = new Map(); // rideId -> { threadId, data } cho chế độ nhận 1 chạm
-const seenMsgIds = new Set();
-
-function errText(e) {
-  return e instanceof Error ? e.message : String(e);
+/** @returns {number|null|undefined} undefined nghĩa là giá trị không hợp lệ */
+function parseExpiry(v) {
+  if (v === null || v === '' || v === undefined) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : undefined;
 }
 
-function detach() {
-  generation++;
-  try {
-    api?.listener.stop();
-  } catch { /* phiên đã đóng */ }
-  api = null;
-}
-
-async function attach(newApi) {
-  detach();
-  const gen = generation;
-  api = newApi;
-  const live = () => gen === generation;
-
-  api.listener.on('connected', () => live() && setStatus({ state: 'connected', message: '' }));
-  api.listener.on('disconnected', () => live() && setStatus({ message: 'Mất kết nối, đang thử lại…' }));
-  api.listener.on('closed', (code) => {
-    if (!live()) return;
-    const why =
-      code === CloseReason.DuplicateConnection || code === CloseReason.KickConnection
-        ? 'Zalo Web đang được mở ở nơi khác nên phiên này bị ngắt. Đóng Zalo Web rồi bấm Kết nối lại.'
-        : `Kết nối đã đóng (mã ${code}).`;
-    setStatus({ state: 'disconnected', message: why });
-    tgSend(`⚠️ Mất kết nối Zalo. ${why}`);
-    pushSend({ id: 'zalo-status', title: 'Mất kết nối Zalo', body: why });
-  });
-  api.listener.on('error', (e) => console.error('Lỗi listener:', errText(e)));
-  api.listener.on('message', (m) => {
-    if (!live()) return;
-    try {
-      onMessage(m);
-    } catch (e) {
-      console.error('Lỗi xử lý tin:', errText(e));
-    }
-  });
-  api.listener.start({ retryOnClose: true });
-  setStatus({ state: 'connecting', qr: null, message: '' });
-
-  try {
-    const { profile } = await api.fetchAccountInfo();
-    if (live()) setStatus({ account: { name: profile.displayName || profile.zaloName || 'Tài khoản Zalo', avatar: profile.avatar || '' } });
-  } catch (e) {
-    console.error('Không lấy được thông tin tài khoản:', errText(e));
-  }
-  refreshGroups(gen).catch((e) => console.error('Không tải được danh sách nhóm:', errText(e)));
-}
-
-async function refreshGroups(gen) {
-  const all = await api.getAllGroups();
-  const ids = Object.keys(all.gridVerMap || {});
-  for (let i = 0; i < ids.length; i += 50) {
-    if (gen !== generation) return;
-    const info = await api.getGroupInfo(ids.slice(i, i + 50));
-    for (const [id, g] of Object.entries(info.gridInfoMap || {})) {
-      groups[id] = { name: g.name || id, enabled: groups[id]?.enabled ?? settings.newGroupsEnabled };
-    }
-  }
-  writeJson('groups.json', groups);
-  broadcast({ type: 'groups', groups });
-}
-
-function ensureGroup(id) {
-  if (!groups[id]) {
-    groups[id] = { name: `Nhóm ${id}`, enabled: settings.newGroupsEnabled };
-    writeJson('groups.json', groups);
-    broadcast({ type: 'groups', groups });
-    const gen = generation;
-    api?.getGroupInfo(id).then((info) => {
-      const name = info.gridInfoMap?.[id]?.name;
-      if (!name || gen !== generation || !groups[id]) return;
-      groups[id].name = name;
-      writeJson('groups.json', groups);
-      broadcast({ type: 'groups', groups });
-    }).catch(() => {});
-  }
-  return groups[id];
-}
-
-function updateRide(id, patch) {
-  const ride = rides.find((r) => r.id === id);
-  if (!ride) return;
-  Object.assign(ride, patch);
-  saveRidesSoon();
-  broadcast({ type: 'ride', ride });
-  tgSyncRide(ride);
-}
-
-async function sendReply(ride, src, how) {
-  const text = ride.scheduled ? settings.scheduledReplyText : settings.replyText;
-  if (!api) {
-    updateRide(ride.id, { status: 'failed', statusText: 'Chưa kết nối Zalo' });
-    return;
-  }
-  try {
-    await api.sendMessage(settings.quote ? { msg: text, quote: src.data } : { msg: text }, src.threadId, ThreadType.Group);
-    updateRide(ride.id, { status: 'accepted', statusText: `${how}: "${text}"` });
-  } catch (e) {
-    updateRide(ride.id, { status: 'failed', statusText: `Gửi thất bại: ${errText(e)}` });
-  }
-}
-
-function onMessage(m) {
-  if (m.type !== ThreadType.Group || m.isSelf) return;
-  const text = m.data.content;
-  if (typeof text !== 'string' || !text.trim()) return;
-
-  const msgId = String(m.data.msgId);
-  if (seenMsgIds.has(msgId)) return;
-  seenMsgIds.add(msgId);
-  if (seenMsgIds.size > 2000) seenMsgIds.delete(seenMsgIds.values().next().value);
-
-  const group = ensureGroup(m.threadId);
-  if (!settings.enabled || !group.enabled) return;
-
-  const ts = Number(m.data.ts);
-  if (Number.isFinite(ts) && Date.now() - ts > STALE_MS) return;
-
-  const result = evaluate(text, settings.accept, settings.scheduled, settings.exclude);
-  if (result.kind !== 'ACCEPT' && result.kind !== 'SCHEDULED') return;
-
-  const ride = {
-    id: crypto.randomUUID(),
-    time: Date.now(),
-    groupId: m.threadId,
-    group: group.name,
-    sender: m.data.dName || '',
-    text,
-    rule: result.rule,
-    scheduled: result.kind === 'SCHEDULED',
-    status: settings.autoMode ? 'sending' : 'pending',
-    statusText: settings.autoMode ? 'Đang gửi…' : 'Chờ bạn bấm Nhận',
+// Lần chạy đầu: tạo tài khoản quản trị và chuyển dữ liệu của bản một người dùng (nếu có) sang tài khoản đó.
+if (!users.length) {
+  const legacy = readJson(dataFile('admin.json'), null);
+  const password = process.env.ADMIN_PASSWORD || legacy?.password || crypto.randomBytes(9).toString('base64url');
+  const admin = {
+    id: crypto.randomUUID(), username: 'admin', name: 'Quản trị viên', role: 'admin',
+    passHash: hashPassword(password), disabled: false, expiresAt: null, createdAt: Date.now(),
   };
-  rides.unshift(ride);
-  for (const old of rides.splice(MAX_RIDES)) pending.delete(old.id);
-  saveRidesSoon();
-  broadcast({ type: 'ride', ride, isNew: true });
-  tgNotifyRide(ride);
-  pushSend({
-    id: ride.id,
-    title: `${settings.autoMode ? 'Cuốc mới (tự động nhận)' : 'Cuốc mới'} • ${ride.group}`,
-    body: `${ride.sender ? ride.sender + ': ' : ''}${ride.text}`.slice(0, 300),
-    pending: ride.status === 'pending',
-  });
-
-  const src = { threadId: m.threadId, data: m.data };
-  if (settings.autoMode) setTimeout(() => sendReply(ride, src, 'Đã tự động nhận'), settings.delayMs);
-  else pending.set(ride.id, src);
+  const dir = path.join(USERS_DIR, admin.id);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const f of ['settings.json', 'groups.json', 'rides.json', 'credentials.json', 'telegram.json', 'push.json']) {
+    if (fs.existsSync(dataFile(f))) fs.renameSync(dataFile(f), path.join(dir, f));
+  }
+  users = [admin];
+  saveUsers();
+  fs.rmSync(dataFile('admin.json'), { force: true }); // mật khẩu giờ chỉ lưu dạng băm
+  console.log(`Đã tạo tài khoản quản trị — tên đăng nhập: admin, mật khẩu: ${password}`);
+  console.log('Hãy đổi mật khẩu sau khi đăng nhập (tab Tài khoản).');
 }
 
-/** Nhận một cuốc đang chờ (dùng chung cho trang web và nút bấm Telegram). */
-async function acceptRide(id) {
-  const ride = rides.find((r) => r.id === id);
-  const src = pending.get(id);
-  if (!ride || !src || ride.status !== 'pending') return { ok: false, text: 'Cuốc này không còn chờ nhận.' };
-  pending.delete(id);
-  updateRide(id, { status: 'sending', statusText: 'Đang gửi…' });
-  await sendReply(ride, src, 'Đã nhận');
-  return { ok: ride.status === 'accepted', text: ride.statusText };
-}
-
-function skipRide(id) {
-  const ride = rides.find((r) => r.id === id);
-  if (!ride || ride.status !== 'pending') return { ok: false, text: 'Cuốc này không còn chờ nhận.' };
-  pending.delete(id);
-  updateRide(id, { status: 'skipped', statusText: 'Đã bỏ qua' });
-  return { ok: true, text: 'Đã bỏ qua' };
-}
-
-async function loginSaved() {
-  const cred = readJson('credentials.json', null);
-  if (!cred) return false;
-  setStatus({ state: 'connecting', qr: null, message: '' });
-  try {
-    await attach(await zalo.login(cred));
-    return true;
-  } catch (e) {
-    console.error('Đăng nhập lại thất bại:', errText(e));
-    setStatus({ state: 'logged_out', account: null, message: 'Phiên Zalo đã hết hạn, hãy quét mã QR lại.' });
-    return false;
+// Quên mật khẩu quản trị: chạy một lần với RESET_ADMIN_PASSWORD=<mật khẩu mới>.
+if (process.env.RESET_ADMIN_PASSWORD) {
+  const admin = users.find((u) => u.role === 'admin');
+  if (!validPassword(process.env.RESET_ADMIN_PASSWORD)) {
+    console.error('RESET_ADMIN_PASSWORD phải dài ít nhất 8 ký tự; bỏ qua.');
+  } else if (admin) {
+    admin.passHash = hashPassword(process.env.RESET_ADMIN_PASSWORD);
+    admin.disabled = false;
+    saveUsers();
+    console.log(`Đã đặt lại mật khẩu cho tài khoản quản trị "${admin.username}". Hãy bỏ biến RESET_ADMIN_PASSWORD ở lần chạy sau.`);
   }
 }
 
-async function loginQr() {
-  if (['qr', 'scanned', 'connecting'].includes(status.state)) return;
-  detach();
-  qrCancelled = false;
-  setStatus({ state: 'qr', qr: null, account: null, message: '' });
-  try {
-    const newApi = await zalo.loginQR({}, (ev) => {
-      switch (ev.type) {
-        case LoginQRCallbackEventType.QRCodeGenerated:
-          qrActions = ev.actions;
-          setStatus({ state: 'qr', qr: ev.data.image, message: '' });
-          break;
-        case LoginQRCallbackEventType.QRCodeExpired:
-          ev.actions.retry();
-          break;
-        case LoginQRCallbackEventType.QRCodeScanned:
-          setStatus({ state: 'scanned', qr: null, account: { name: ev.data.display_name, avatar: ev.data.avatar } });
-          break;
-        case LoginQRCallbackEventType.QRCodeDeclined:
-          setStatus({ state: 'qr', qr: null, account: null, message: 'Bạn đã từ chối trên điện thoại. Đang tạo mã mới…' });
-          ev.actions.retry();
-          break;
-        case LoginQRCallbackEventType.GotLoginInfo:
-          writeJson('credentials.json', ev.data);
-          break;
-      }
-    });
-    qrActions = null;
-    await attach(newApi);
-  } catch (e) {
-    qrActions = null;
-    // Người dùng tự bấm Hủy thì không báo lỗi.
-    setStatus({ state: 'logged_out', qr: null, account: null, message: qrCancelled ? '' : `Đăng nhập chưa thành công: ${errText(e)}` });
-  }
+// ---------------------------------------------------------------- PHIÊN ĐĂNG NHẬP
+// Lưu xuống đĩa (dạng băm) để nút bấm trên thông báo đẩy vẫn dùng được sau khi khởi động lại máy chủ.
+const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('hex');
+/** @type {Map<string, {userId: string, exp: number}>} */
+const sessions = new Map(Object.entries(readJson(dataFile('sessions.json'), {})));
+let sessionsTimer = null;
+
+function saveSessionsSoon() {
+  if (sessionsTimer) return;
+  sessionsTimer = setTimeout(() => {
+    sessionsTimer = null;
+    writeJson(dataFile('sessions.json'), Object.fromEntries(sessions));
+  }, 300);
 }
 
-function logout() {
-  qrCancelled = true;
-  try {
-    qrActions?.abort();
-  } catch { /* không có mã QR đang chờ */ }
-  qrActions = null;
-  detach();
-  pending.clear();
-  fs.rmSync(path.join(DATA_DIR, 'credentials.json'), { force: true });
-  setStatus({ state: 'logged_out', qr: null, account: null, message: '' });
+function dropSessions(userId, exceptHash) {
+  for (const [hash, s] of sessions) if (s.userId === userId && hash !== exceptHash) sessions.delete(hash);
+  saveSessionsSoon();
 }
 
-// ---------------------------------------------------------------- TELEGRAM
-// Báo cuốc mới qua bot Telegram, kèm nút Nhận/Bỏ qua. Mã bot là bí mật: chỉ lưu ở
-// data/telegram.json, không bao giờ gửi về trình duyệt hay ghi ra log.
-let tg = { token: '', chatId: null, botName: '', ...readJson('telegram.json', {}) };
-let tgPairCode = null;
-let tgAbort = null;
-let tgOffset = 0;
-const tgMessages = new Map(); // rideId -> message_id của tin báo trên Telegram
-
-function tgPublic() {
-  return {
-    configured: !!tg.token,
-    linked: !!tg.chatId,
-    botName: tg.botName,
-    pairCode: tg.token && !tg.chatId ? tgPairCode : null,
-  };
+function parseCookies(header = '') {
+  return Object.fromEntries(
+    header.split(';').map((p) => p.trim().split('=')).filter((p) => p.length === 2)
+  );
 }
 
-function tgChanged() {
-  broadcast({ type: 'telegram', telegram: tgPublic() });
-}
-
-async function tgCall(method, body, { token = tg.token, signal } = {}) {
-  let res;
-  try {
-    res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body || {}),
-      signal: signal || AbortSignal.timeout(15_000),
-    });
-  } catch (e) {
-    if (e?.name === 'AbortError') throw e;
-    throw new Error('Không kết nối được tới Telegram.'); // không lặp lại lỗi gốc vì có thể chứa mã bot
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!data.ok) throw new Error(data.description || `Telegram trả về lỗi ${res.status}`);
-  return data.result;
-}
-
-/** Gửi một dòng thông báo tới chat đã liên kết; lỗi chỉ ghi log, không làm hỏng luồng chính. */
-function tgSend(text, extra) {
-  if (!tg.token || !tg.chatId) return Promise.resolve(null);
-  return tgCall('sendMessage', { chat_id: tg.chatId, text, ...extra }).catch((e) => {
-    console.error('Telegram:', errText(e));
+/** @returns {{user: User, hash: string} | null} */
+function authOf(req) {
+  const sid = parseCookies(req.headers.cookie).sid;
+  if (!sid) return null;
+  const hash = tokenHash(sid);
+  const s = sessions.get(hash);
+  if (!s) return null;
+  const user = users.find((u) => u.id === s.userId);
+  if (s.exp < Date.now() || !user || !isActive(user)) {
+    sessions.delete(hash);
+    saveSessionsSoon();
     return null;
-  });
-}
-
-function tgRideText(ride) {
-  const head = `🚕 Cuốc mới • ${ride.group}${ride.scheduled ? ' • hẹn giờ' : ''}`;
-  const body = `${ride.sender ? ride.sender + ': ' : ''}${ride.text}`.slice(0, 3500);
-  return `${head}\n\n${body}\n\n— ${ride.statusText}`;
-}
-
-function tgRideButtons(ride) {
-  if (ride.status !== 'pending') return { inline_keyboard: [] };
-  return {
-    inline_keyboard: [[
-      { text: '✅ NHẬN CUỐC', callback_data: `a:${ride.id}` },
-      { text: 'Bỏ qua', callback_data: `s:${ride.id}` },
-    ]],
-  };
-}
-
-async function tgNotifyRide(ride) {
-  const sent = await tgSend(tgRideText(ride), { reply_markup: tgRideButtons(ride) });
-  if (!sent) return;
-  tgMessages.set(ride.id, sent.message_id);
-  if (tgMessages.size > MAX_RIDES) tgMessages.delete(tgMessages.keys().next().value);
-  // Trạng thái có thể đã đổi trong lúc tin đang gửi (tự động nhận rất nhanh).
-  const now = rides.find((r) => r.id === ride.id);
-  if (now && tgRideText(now) !== tgRideText(ride)) tgSyncRide(now);
-}
-
-function tgSyncRide(ride) {
-  const messageId = tgMessages.get(ride.id);
-  if (!messageId || !tg.token || !tg.chatId) return;
-  tgCall('editMessageText', {
-    chat_id: tg.chatId,
-    message_id: messageId,
-    text: tgRideText(ride),
-    reply_markup: tgRideButtons(ride),
-  }).catch((e) => {
-    if (!/not modified/i.test(errText(e))) console.error('Telegram:', errText(e));
-  });
-}
-
-async function tgHandle(update) {
-  const msg = update.message;
-  if (msg?.text) {
-    const text = msg.text.trim();
-    const reply = (t) => tgCall('sendMessage', { chat_id: msg.chat.id, text: t }).catch(() => {});
-    if (!tg.chatId) {
-      if (msg.chat.type === 'private' && tgPairCode && text === tgPairCode) {
-        tg.chatId = msg.chat.id;
-        tgPairCode = null;
-        writeJson('telegram.json', tg);
-        tgChanged();
-        await reply('✅ Đã liên kết. Từ giờ cuốc mới sẽ được báo vào đây.');
-      } else {
-        await reply('Hãy gửi mã ghép nối 6 số đang hiện trên bảng điều khiển (tab Telegram).');
-      }
-    } else if (msg.chat.id === tg.chatId) {
-      const waiting = rides.filter((r) => r.status === 'pending').length;
-      await reply(
-        `Zalo: ${status.state === 'connected' ? 'đã kết nối' : 'CHƯA kết nối'}\n` +
-        `Bắt cuốc: ${settings.enabled ? 'đang bật' : 'đang tắt'} (${settings.autoMode ? 'tự động nhận' : 'nhận một chạm'})\n` +
-        `Cuốc đang chờ: ${waiting}`
-      );
-    }
-    return;
   }
-
-  const cq = update.callback_query;
-  if (!cq) return;
-  const answer = (text) => tgCall('answerCallbackQuery', { callback_query_id: cq.id, text }).catch(() => {});
-  // Chỉ chat đã liên kết mới được bấm nút.
-  if (!tg.chatId || cq.message?.chat?.id !== tg.chatId) return answer('Không có quyền.');
-  const [action, id] = String(cq.data || '').split(':');
-  if (action === 'a') return answer((await acceptRide(id)).text.slice(0, 190));
-  if (action === 's') return answer(skipRide(id).text);
-  return answer('Không hiểu lệnh.');
+  return { user, hash };
 }
 
-function tgStop() {
-  tgAbort?.abort();
-  tgAbort = null;
-}
-
-function tgStart() {
-  tgStop();
-  if (!tg.token) return;
-  if (!tg.chatId && !tgPairCode) tgPairCode = String(crypto.randomInt(100000, 1000000));
-  const ctl = (tgAbort = new AbortController());
-  const token = tg.token;
-  (async () => {
-    while (!ctl.signal.aborted) {
-      try {
-        const updates = await tgCall(
-          'getUpdates',
-          { offset: tgOffset, timeout: 25, allowed_updates: ['message', 'callback_query'] },
-          { token, signal: AbortSignal.any([ctl.signal, AbortSignal.timeout(40_000)]) }
-        );
-        for (const u of updates) {
-          tgOffset = u.update_id + 1;
-          if (ctl.signal.aborted) return;
-          await tgHandle(u).catch((e) => console.error('Telegram:', errText(e)));
-        }
-      } catch (e) {
-        if (ctl.signal.aborted) return;
-        if (e?.name !== 'TimeoutError') console.error('Telegram:', errText(e));
-        await new Promise((r) => setTimeout(r, 5000));
-      }
-    }
-  })();
-}
-
-// ---------------------------------------------------------------- THÔNG BÁO ĐẨY (WEB PUSH)
-// Trình duyệt đăng ký nhận thông báo; máy chủ đẩy tin qua dịch vụ đẩy của trình duyệt
-// (Chrome/Edge: FCM, Firefox: Mozilla, Safari: Apple) nên tới được cả khi đã đóng trang.
-const MAX_PUSH_SUBS = 20;
-let vapid = readJson('vapid.json', null);
+// ---------------------------------------------------------------- TENANT (phần bắt cuốc của từng người dùng)
+let vapid = readJson(dataFile('vapid.json'), null);
 if (!vapid?.publicKey || !vapid?.privateKey) {
   vapid = webpush.generateVAPIDKeys();
-  writeJson('vapid.json', vapid);
+  writeJson(dataFile('vapid.json'), vapid);
 }
 // Apple yêu cầu VAPID_SUBJECT là địa chỉ liên hệ thật (mailto: hoặc https://) khi dùng trên iPhone.
 webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:admin@mt-batcuoc.invalid', vapid.publicKey, vapid.privateKey);
 
-/** @type {{endpoint: string, keys: {p256dh: string, auth: string}}[]} */
-let pushSubs = readJson('push.json', []);
+/** @type {Map<string, Tenant>} */
+const tenants = new Map();
 
-function pushRemove(endpoint) {
-  const before = pushSubs.length;
-  pushSubs = pushSubs.filter((s) => s.endpoint !== endpoint);
-  if (pushSubs.length !== before) writeJson('push.json', pushSubs);
-}
-
-async function pushOne(sub, payload) {
-  const opts = { TTL: 120, urgency: 'high', timeout: 10_000 };
-  try {
-    await webpush.sendNotification(sub, payload, opts);
-  } catch (e) {
-    if (e?.statusCode === 404 || e?.statusCode === 410) {
-      pushRemove(sub.endpoint); // trình duyệt đã hủy đăng ký
-      return false;
-    }
-    if (e?.statusCode) throw e;
-    await webpush.sendNotification(sub, payload, opts); // lỗi mạng: thử lại một lần
+function tenantOf(user) {
+  let t = tenants.get(user.id);
+  if (!t) {
+    t = new Tenant(user.id, path.join(USERS_DIR, user.id), user.username);
+    tenants.set(user.id, t);
   }
-  return true;
+  return t;
 }
 
-/** Đẩy tới mọi trình duyệt đã đăng ký; trả về số lượt gửi thành công. */
-async function pushSend(data) {
-  if (!pushSubs.length) return 0;
-  const payload = JSON.stringify(data);
-  const results = await Promise.allSettled(pushSubs.map((sub) => pushOne(sub, payload)));
-  for (const r of results) if (r.status === 'rejected') console.error('Thông báo đẩy:', r.reason?.statusCode || errText(r.reason));
-  return results.filter((r) => r.status === 'fulfilled' && r.value).length;
+function inactiveReason(user) {
+  return user.disabled ? 'Tài khoản đã bị khóa. Liên hệ quản trị viên.' : 'Tài khoản đã hết hạn sử dụng. Liên hệ quản trị viên để gia hạn.';
+}
+
+/** Đưa trạng thái chạy của tenant về đúng với trạng thái tài khoản (bật khi hoạt động, dừng khi khóa/hết hạn). */
+function syncTenant(user) {
+  const t = tenantOf(user);
+  if (isActive(user)) {
+    t.start();
+  } else {
+    if (t.running) t.stop(inactiveReason(user));
+    dropSessions(user.id);
+    t.closeSockets();
+  }
+}
+
+function sendMe(user) {
+  tenants.get(user.id)?.broadcast({ type: 'me', me: publicUser(user) });
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -562,31 +207,7 @@ app.use((req, res, next) => {
   next();
 });
 
-const sessions = new Map(); // token -> hết hạn
 const attempts = new Map(); // ip -> { count, reset }
-
-function parseCookies(header = '') {
-  return Object.fromEntries(
-    header.split(';').map((p) => p.trim().split('=')).filter((p) => p.length === 2)
-  );
-}
-
-function isAuthed(req) {
-  const sid = parseCookies(req.headers.cookie).sid;
-  const exp = sid && sessions.get(sid);
-  if (!exp) return false;
-  if (exp < Date.now()) {
-    sessions.delete(sid);
-    return false;
-  }
-  return true;
-}
-
-function safeEqual(a, b) {
-  const ha = crypto.createHash('sha256').update(String(a)).digest();
-  const hb = crypto.createHash('sha256').update(String(b)).digest();
-  return crypto.timingSafeEqual(ha, hb);
-}
 
 app.post('/api/login', (req, res) => {
   const now = Date.now();
@@ -594,26 +215,57 @@ app.post('/api/login', (req, res) => {
   if (a && a.reset > now && a.count >= 5) {
     return res.status(429).json({ error: 'Thử sai quá nhiều lần. Đợi một phút rồi thử lại.' });
   }
-  if (!safeEqual(req.body?.password ?? '', adminPassword)) {
+  const username = String(req.body?.username ?? '').trim().toLowerCase();
+  const user = users.find((u) => u.username === username);
+  const ok = checkPassword(req.body?.password ?? '', user ? user.passHash : DUMMY_HASH) && !!user;
+  if (!ok) {
     attempts.set(req.ip, a && a.reset > now ? { ...a, count: a.count + 1 } : { count: 1, reset: now + 60_000 });
-    return res.status(401).json({ error: 'Sai mật khẩu.' });
+    return res.status(401).json({ error: 'Sai tên đăng nhập hoặc mật khẩu.' });
   }
   attempts.delete(req.ip);
+  if (!isActive(user)) return res.status(403).json({ error: inactiveReason(user) });
+
   const sid = crypto.randomBytes(32).toString('base64url');
-  sessions.set(sid, now + SESSION_MS);
+  sessions.set(tokenHash(sid), { userId: user.id, exp: now + SESSION_MS });
+  saveSessionsSoon();
   res.cookie('sid', sid, { httpOnly: true, sameSite: 'strict', secure: req.secure, maxAge: SESSION_MS, path: '/' });
   res.json({ ok: true });
 });
 
 app.post('/api/logout', (req, res) => {
-  sessions.delete(parseCookies(req.headers.cookie).sid);
+  const sid = parseCookies(req.headers.cookie).sid;
+  if (sid) {
+    sessions.delete(tokenHash(sid));
+    saveSessionsSoon();
+  }
   res.clearCookie('sid', { path: '/' });
   res.json({ ok: true });
 });
 
-app.use('/api', (req, res, next) => (isAuthed(req) ? next() : res.status(401).json({ error: 'Chưa đăng nhập.' })));
+app.use('/api', (req, res, next) => {
+  const auth = authOf(req);
+  if (!auth) return res.status(401).json({ error: 'Chưa đăng nhập.' });
+  req.user = auth.user;
+  req.sessionHash = auth.hash;
+  req.tenant = tenantOf(auth.user);
+  next();
+});
 
-app.get('/api/state', (req, res) => res.json({ status, settings, groups, rides, telegram: tgPublic() }));
+// ------------------------------------------------------------ tài khoản của chính mình
+app.get('/api/me', (req, res) => res.json({ me: publicUser(req.user) }));
+
+app.post('/api/me/password', (req, res) => {
+  const { current, next } = req.body || {};
+  if (!checkPassword(current ?? '', req.user.passHash)) return res.status(400).json({ error: 'Mật khẩu hiện tại không đúng.' });
+  if (!validPassword(next)) return res.status(400).json({ error: 'Mật khẩu mới phải dài ít nhất 8 ký tự.' });
+  req.user.passHash = hashPassword(next);
+  saveUsers();
+  dropSessions(req.user.id, req.sessionHash); // đăng xuất các thiết bị khác
+  res.json({ ok: true });
+});
+
+// ------------------------------------------------------------ bắt cuốc (theo người dùng đang đăng nhập)
+app.get('/api/state', (req, res) => res.json({ ...req.tenant.snapshot(), me: publicUser(req.user) }));
 
 const BOOL_KEYS = ['enabled', 'autoMode', 'quote', 'newGroupsEnabled'];
 const RULE_KEYS = ['accept', 'scheduled', 'exclude'];
@@ -621,7 +273,7 @@ const REPLY_KEYS = ['replyText', 'scheduledReplyText'];
 
 app.put('/api/settings', (req, res) => {
   const body = req.body || {};
-  const next = { ...settings };
+  const next = { ...req.tenant.settings };
   for (const k of BOOL_KEYS) if (typeof body[k] === 'boolean') next[k] = body[k];
   for (const k of RULE_KEYS) if (typeof body[k] === 'string') next[k] = body[k].slice(0, 5000);
   for (const k of REPLY_KEYS) {
@@ -635,31 +287,22 @@ app.put('/api/settings', (req, res) => {
     if (!Number.isFinite(d) || d < 0 || d > 60_000) return res.status(400).json({ error: 'Độ trễ phải từ 0 đến 60000 mili giây.' });
     next.delayMs = Math.round(d);
   }
-  settings = next;
-  writeJson('settings.json', settings);
-  broadcast({ type: 'settings', settings });
+  req.tenant.setSettings(next);
   res.json({ ok: true });
 });
 
 app.put('/api/groups', (req, res) => {
   const { id, enabled } = req.body || {};
   if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'Thiếu trạng thái bật/tắt.' });
-  if (id === undefined) {
-    for (const g of Object.values(groups)) g.enabled = enabled;
-  } else if (Object.hasOwn(groups, id)) {
-    groups[id].enabled = enabled;
-  } else {
-    return res.status(404).json({ error: 'Không tìm thấy nhóm.' });
-  }
-  writeJson('groups.json', groups);
-  broadcast({ type: 'groups', groups });
+  if (id !== undefined && typeof id !== 'string') return res.status(400).json({ error: 'Mã nhóm không hợp lệ.' });
+  if (!req.tenant.setGroupEnabled(id, enabled)) return res.status(404).json({ error: 'Không tìm thấy nhóm.' });
   res.json({ ok: true });
 });
 
 app.post('/api/groups/refresh', async (req, res) => {
-  if (!api) return res.status(409).json({ error: 'Chưa kết nối Zalo.' });
+  if (!req.tenant.api) return res.status(409).json({ error: 'Chưa kết nối Zalo.' });
   try {
-    await refreshGroups(generation);
+    await req.tenant.refreshGroups();
     res.json({ ok: true });
   } catch (e) {
     res.status(502).json({ error: `Không tải được danh sách nhóm: ${errText(e)}` });
@@ -667,22 +310,19 @@ app.post('/api/groups/refresh', async (req, res) => {
 });
 
 app.post('/api/rides/:id/accept', async (req, res) => {
-  const r = await acceptRide(req.params.id);
-  if (!r.ok && r.text === 'Cuốc này không còn chờ nhận.') return res.status(409).json({ error: r.text });
+  const r = await req.tenant.acceptRide(req.params.id);
+  if (r.gone) return res.status(409).json({ error: r.text });
   res.json({ ok: r.ok, statusText: r.text });
 });
 
 app.post('/api/rides/:id/skip', (req, res) => {
-  const r = skipRide(req.params.id);
+  const r = req.tenant.skipRide(req.params.id);
   if (!r.ok) return res.status(409).json({ error: r.text });
   res.json({ ok: true });
 });
 
 app.delete('/api/rides', (req, res) => {
-  rides = [];
-  pending.clear();
-  saveRidesSoon();
-  broadcast({ type: 'rides', rides });
+  req.tenant.clearRides();
   res.json({ ok: true });
 });
 
@@ -695,21 +335,20 @@ app.post('/api/push/subscribe', (req, res) => {
     typeof sub.keys?.p256dh === 'string' && sub.keys.p256dh.length <= 200 &&
     typeof sub.keys?.auth === 'string' && sub.keys.auth.length <= 100;
   if (!ok) return res.status(400).json({ error: 'Đăng ký thông báo không hợp lệ.' });
-  pushSubs = pushSubs.filter((s) => s.endpoint !== sub.endpoint);
-  pushSubs.push({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } });
-  pushSubs = pushSubs.slice(-MAX_PUSH_SUBS);
-  writeJson('push.json', pushSubs);
+  // Một trình duyệt chỉ nhận thông báo của một tài khoản: gỡ khỏi các tài khoản khác trước.
+  for (const t of tenants.values()) if (t !== req.tenant) t.pushRemove(sub.endpoint);
+  req.tenant.pushAdd({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } });
   res.json({ ok: true });
 });
 
 app.post('/api/push/unsubscribe', (req, res) => {
-  if (typeof req.body?.endpoint === 'string') pushRemove(req.body.endpoint);
+  if (typeof req.body?.endpoint === 'string') req.tenant.pushRemove(req.body.endpoint);
   res.json({ ok: true });
 });
 
 app.post('/api/push/test', async (req, res) => {
-  if (!pushSubs.length) return res.status(409).json({ error: 'Chưa có trình duyệt nào bật thông báo đẩy.' });
-  const sent = await pushSend({ id: 'test', title: 'MT BắtCuốc', body: 'Tin thử: thông báo đẩy đang hoạt động.' });
+  if (!req.tenant.pushSubs.length) return res.status(409).json({ error: 'Chưa có trình duyệt nào bật thông báo đẩy.' });
+  const sent = await req.tenant.pushSend({ id: 'test', title: 'MT BắtCuốc', body: 'Tin thử: thông báo đẩy đang hoạt động.' });
   if (!sent) return res.status(502).json({ error: 'Không gửi được. Hãy tắt rồi bật lại công tắc Thông báo đẩy trên thiết bị này.' });
   res.json({ ok: true, sent });
 });
@@ -717,36 +356,24 @@ app.post('/api/push/test', async (req, res) => {
 app.put('/api/telegram', async (req, res) => {
   const token = String(req.body?.token ?? '').trim();
   if (!/^\d{5,}:[\w-]{30,}$/.test(token)) return res.status(400).json({ error: 'Mã bot không đúng dạng. Hãy dán nguyên mã BotFather gửi cho bạn.' });
-  let me;
   try {
-    me = await tgCall('getMe', {}, { token });
+    await req.tenant.tgSetToken(token);
+    res.json({ ok: true });
   } catch (e) {
-    return res.status(400).json({ error: `Telegram không chấp nhận mã bot này: ${errText(e)}` });
+    res.status(400).json({ error: `Telegram không chấp nhận mã bot này: ${errText(e)}` });
   }
-  tg = { token, chatId: null, botName: me.username || '' };
-  tgPairCode = null;
-  tgOffset = 0;
-  tgMessages.clear();
-  writeJson('telegram.json', tg);
-  tgStart();
-  tgChanged();
-  res.json({ ok: true });
 });
 
 app.delete('/api/telegram', (req, res) => {
-  tgStop();
-  tg = { token: '', chatId: null, botName: '' };
-  tgPairCode = null;
-  tgMessages.clear();
-  fs.rmSync(path.join(DATA_DIR, 'telegram.json'), { force: true });
-  tgChanged();
+  req.tenant.tgClear();
   res.json({ ok: true });
 });
 
 app.post('/api/telegram/test', async (req, res) => {
-  if (!tg.token || !tg.chatId) return res.status(409).json({ error: 'Chưa liên kết Telegram.' });
+  const t = req.tenant;
+  if (!t.tg.token || !t.tg.chatId) return res.status(409).json({ error: 'Chưa liên kết Telegram.' });
   try {
-    await tgCall('sendMessage', { chat_id: tg.chatId, text: '🔔 Tin thử từ MT BắtCuốc. Thông báo đang hoạt động.' });
+    await t.tgCall('sendMessage', { chat_id: t.tg.chatId, text: '🔔 Tin thử từ MT BắtCuốc. Thông báo đang hoạt động.' });
     res.json({ ok: true });
   } catch (e) {
     res.status(502).json({ error: `Gửi thử thất bại: ${errText(e)}` });
@@ -754,17 +381,115 @@ app.post('/api/telegram/test', async (req, res) => {
 });
 
 app.post('/api/zalo/login', (req, res) => {
-  loginQr();
+  req.tenant.loginQr();
   res.json({ ok: true });
 });
 
 app.post('/api/zalo/reconnect', async (req, res) => {
-  if (['qr', 'scanned', 'connecting'].includes(status.state)) return res.json({ ok: true });
-  res.json({ ok: await loginSaved() });
+  if (['qr', 'scanned', 'connecting'].includes(req.tenant.status.state)) return res.json({ ok: true });
+  res.json({ ok: await req.tenant.loginSaved() });
 });
 
 app.post('/api/zalo/logout', (req, res) => {
-  logout();
+  req.tenant.logoutZalo();
+  res.json({ ok: true });
+});
+
+// ------------------------------------------------------------ quản trị
+app.use('/api/admin', (req, res, next) =>
+  req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Chỉ quản trị viên mới dùng được chức năng này.' })
+);
+
+function adminView(u) {
+  const t = tenants.get(u.id);
+  return {
+    ...publicUser(u),
+    expired: isExpired(u),
+    zalo: t ? { state: t.status.state, account: t.status.account?.name || '' } : { state: 'logged_out', account: '' },
+    enabled: !!t?.settings.enabled,
+    autoMode: !!t?.settings.autoMode,
+    groupsOn: t ? Object.values(t.groups).filter((g) => g.enabled).length : 0,
+    rides: t ? t.rides.length : 0,
+    lastRide: t?.rides[0]?.time || null,
+  };
+}
+
+/** Số quản trị viên còn đăng nhập được, không tính tài khoản exceptId. */
+const adminCount = (exceptId) => users.filter((u) => u.role === 'admin' && isActive(u) && u.id !== exceptId).length;
+
+app.get('/api/admin/users', (req, res) => res.json({ users: users.map(adminView) }));
+
+app.post('/api/admin/users', (req, res) => {
+  const body = req.body || {};
+  const username = String(body.username ?? '').trim().toLowerCase();
+  const name = String(body.name ?? '').trim().slice(0, 80);
+  const role = body.role === 'admin' ? 'admin' : 'user';
+  const expiresAt = parseExpiry(body.expiresAt);
+  if (!validUsername(username)) return res.status(400).json({ error: 'Tên đăng nhập gồm 3–32 ký tự: chữ thường không dấu, số, dấu chấm, gạch dưới, gạch ngang.' });
+  if (users.some((u) => u.username === username)) return res.status(409).json({ error: 'Tên đăng nhập đã tồn tại.' });
+  if (!validPassword(body.password)) return res.status(400).json({ error: 'Mật khẩu phải dài ít nhất 8 ký tự.' });
+  if (expiresAt === undefined) return res.status(400).json({ error: 'Hạn dùng không hợp lệ.' });
+  if (users.length >= MAX_USERS) return res.status(409).json({ error: `Đã đạt giới hạn ${MAX_USERS} tài khoản.` });
+
+  const user = {
+    id: crypto.randomUUID(), username, name: name || username, role,
+    passHash: hashPassword(body.password), disabled: false, expiresAt, createdAt: Date.now(),
+  };
+  users.push(user);
+  saveUsers();
+  syncTenant(user);
+  res.json({ ok: true, user: adminView(user) });
+});
+
+app.patch('/api/admin/users/:id', (req, res) => {
+  const user = users.find((u) => u.id === req.params.id);
+  if (!user) return res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+  const body = req.body || {};
+  const next = { ...user };
+
+  if (body.name !== undefined) next.name = String(body.name).trim().slice(0, 80) || user.username;
+  if (body.role !== undefined) next.role = body.role === 'admin' ? 'admin' : 'user';
+  if (body.disabled !== undefined) next.disabled = !!body.disabled;
+  if (body.expiresAt !== undefined) {
+    const e = parseExpiry(body.expiresAt);
+    if (e === undefined) return res.status(400).json({ error: 'Hạn dùng không hợp lệ.' });
+    next.expiresAt = e;
+  }
+  if (body.password !== undefined && body.password !== '') {
+    if (!validPassword(body.password)) return res.status(400).json({ error: 'Mật khẩu phải dài ít nhất 8 ký tự.' });
+    next.passHash = hashPassword(body.password);
+  }
+
+  // Không để hệ thống rơi vào tình trạng không còn quản trị viên nào đăng nhập được.
+  const stillAdmin = next.role === 'admin' && isActive(next);
+  if (!stillAdmin && adminCount(user.id) === 0) {
+    return res.status(409).json({ error: 'Đây là quản trị viên duy nhất còn hoạt động; không thể khóa, đặt hết hạn hoặc hạ quyền.' });
+  }
+
+  const passwordChanged = next.passHash !== user.passHash;
+  Object.assign(user, next);
+  saveUsers();
+  if (passwordChanged) {
+    dropSessions(user.id, user.id === req.user.id ? req.sessionHash : undefined);
+    if (user.id !== req.user.id) tenants.get(user.id)?.closeSockets();
+  }
+  syncTenant(user);
+  sendMe(user);
+  res.json({ ok: true, user: adminView(user) });
+});
+
+app.delete('/api/admin/users/:id', (req, res) => {
+  const user = users.find((u) => u.id === req.params.id);
+  if (!user) return res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+  if (user.id === req.user.id) return res.status(409).json({ error: 'Không thể tự xóa tài khoản đang đăng nhập.' });
+  if (user.role === 'admin' && isActive(user) && adminCount(user.id) === 0) {
+    return res.status(409).json({ error: 'Không thể xóa quản trị viên duy nhất còn hoạt động.' });
+  }
+  dropSessions(user.id);
+  tenantOf(user).destroy();
+  tenants.delete(user.id);
+  users = users.filter((u) => u.id !== user.id);
+  saveUsers();
   res.json({ ok: true });
 });
 
@@ -773,7 +498,10 @@ app.use(express.static(path.join(ROOT, 'public')));
 // Đường dẫn lạ (ví dụ /login do trình duyệt nhớ từ ứng dụng khác) thì đưa về trang chính.
 app.use((req, res) => (req.method === 'GET' ? res.redirect('/') : res.status(404).json({ error: 'Không tìm thấy.' })));
 
+// ---------------------------------------------------------------- WEBSOCKET
+const wss = new WebSocketServer({ noServer: true });
 const server = http.createServer(app);
+
 server.on('upgrade', (req, socket, head) => {
   // Chỉ nhận kết nối WebSocket từ chính trang này và đã đăng nhập.
   const origin = req.headers.origin;
@@ -781,24 +509,48 @@ server.on('upgrade', (req, socket, head) => {
   try {
     sameOrigin = !origin || new URL(origin).host === req.headers.host;
   } catch { /* origin không hợp lệ */ }
-  if (req.url !== '/ws' || !sameOrigin || !isAuthed(req)) {
+  const auth = req.url === '/ws' && sameOrigin ? authOf(req) : null;
+  if (!auth) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return;
   }
-  wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({ type: 'state', status, settings, groups, rides, telegram: tgPublic() })));
+  const tenant = tenantOf(auth.user);
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    tenant.sockets.add(ws);
+    ws.on('close', () => tenant.sockets.delete(ws));
+    ws.send(JSON.stringify({ type: 'state', ...tenant.snapshot(), me: publicUser(auth.user) }));
+  });
 });
 
+// ---------------------------------------------------------------- KHỞI ĐỘNG
 server.listen(PORT, HOST, () => {
   console.log(`MT BắtCuốc đang chạy tại http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
-  loginSaved();
-  tgStart();
+  for (const user of users) if (isActive(user)) tenantOf(user).start();
 });
 
+// Mỗi phút: dừng các tài khoản vừa hết hạn và dọn phiên đăng nhập cũ.
+setInterval(() => {
+  for (const user of users) {
+    const t = tenants.get(user.id);
+    if (t?.running && !isActive(user)) syncTenant(user);
+  }
+  const now = Date.now();
+  for (const [hash, s] of sessions) {
+    if (s.exp < now) {
+      sessions.delete(hash);
+      saveSessionsSoon();
+    }
+  }
+}, 60_000).unref();
+
 function shutdown() {
-  if (ridesTimer) writeJson('rides.json', rides);
-  detach();
-  tgStop();
+  for (const t of tenants.values()) {
+    t.flush();
+    t.detach();
+    t.tgStop();
+  }
+  if (sessionsTimer) writeJson(dataFile('sessions.json'), Object.fromEntries(sessions));
   process.exit(0);
 }
 process.on('SIGINT', shutdown);
