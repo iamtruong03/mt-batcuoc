@@ -1,9 +1,9 @@
-// MT BắtCuốc – app iOS. App là "bảng điều khiển" của máy chủ webapp: máy chủ nghe Zalo và
+// MT BắtCuốc – app iOS và Android. App là "bảng điều khiển" của máy chủ webapp: máy chủ nghe Zalo và
 // bắt cuốc; app hiện cuốc theo thời gian thực, báo bằng chuông/giọng đọc/thông báo đẩy và
 // gửi lệnh Nhận cuốc / Không nhận.
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, Modal, Pressable, Text, View } from 'react-native';
+import { ActivityIndicator, AppState, BackHandler, Modal, Pressable, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Notifications from 'expo-notifications';
@@ -100,6 +100,16 @@ function Main({ onLoggedOut }: { onLoggedOut: () => void }) {
     setBanner(m);
     setTimeout(() => setBanner((b) => (b === m ? '' : b)), 5000);
   }, []);
+
+  // ------------------------------------------------------------ nút Quay lại (Android)
+  useEffect(() => {
+    if (tab === 'rides') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setTab('rides');
+      return true;
+    });
+    return () => sub.remove();
+  }, [tab]);
 
   // ------------------------------------------------------------ tùy chọn trên máy
   useEffect(() => {

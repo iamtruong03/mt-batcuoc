@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Image, KeyboardAvoidingView, Platform, ScrollView, Text, View } from 'react-native';
+import { Image, KeyboardAvoidingView, ScrollView, Text, View } from 'react-native';
 import { login, getServer, type Me } from '../api';
 import { Btn, C, Card, ErrorText, Field, Muted, s } from '../ui';
 
@@ -23,7 +23,7 @@ export default function Login({ onDone }: { onDone: (me: Me) => void }) {
   }
 
   return (
-    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, backgroundColor: C.bg }}>
+    <KeyboardAvoidingView behavior="padding" style={{ flex: 1, backgroundColor: C.bg }}>
       <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 20 }} keyboardShouldPersistTaps="handled">
         <Card>
           <Image source={require('../../assets/icon.png')} style={{ width: 64, height: 64, borderRadius: 14, marginBottom: 12 }} />

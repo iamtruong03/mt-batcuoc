@@ -496,7 +496,8 @@ export class Tenant {
       title: data.title,
       body: data.body,
       data: { id: data.id, pending: !!data.pending },
-      sound: 'chime.wav',
+      sound: 'chime.wav', // iOS; Android lấy tiếng chuông từ kênh thông báo bên dưới
+      channelId: 'rides', // kênh do app Android tạo (src/notify.ts)
       priority: 'high',
       ttl: 120,
       ...(data.pending ? { categoryId: 'ride' } : {}),

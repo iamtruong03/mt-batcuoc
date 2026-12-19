@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { KeyboardAvoidingView, Platform, ScrollView, Text, View } from 'react-native';
+import { KeyboardAvoidingView, ScrollView, Text, View } from 'react-native';
 import { request, type Settings } from '../api';
 import { evaluate } from '../keyword';
 import { Btn, C, Card, ErrorText, Field, H2, Muted, SwitchRow, s } from '../ui';
@@ -60,7 +60,7 @@ export default function Keywords({ settings, onError }: { settings: Settings; on
   const lines = sample.split('\n').map((l) => l.trim()).filter(Boolean);
 
   return (
-    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }} keyboardVerticalOffset={90}>
+    <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }} keyboardVerticalOffset={90}>
       <ScrollView contentContainerStyle={s.screen} keyboardShouldPersistTaps="handled">
         <Card style={{ backgroundColor: C.amberSoft, borderColor: '#f3d19c' }}>
           <Text style={{ color: C.ink }}>

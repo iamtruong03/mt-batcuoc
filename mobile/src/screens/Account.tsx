@@ -51,7 +51,7 @@ export default function Account({ me, push, onEnablePush, onLogout }: Props) {
   }
 
   return (
-    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }} keyboardVerticalOffset={90}>
+    <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }} keyboardVerticalOffset={90}>
       <ScrollView contentContainerStyle={s.screen} keyboardShouldPersistTaps="handled">
         <Card>
           <H2>Tài khoản</H2>
@@ -73,7 +73,9 @@ export default function Account({ me, push, onEnablePush, onLogout }: Props) {
           </View>
           {testNote ? <Muted style={{ marginTop: 8 }}>{testNote}</Muted> : null}
           <Muted style={{ marginTop: 10 }}>
-            Mẹo: bật Cài đặt → Thông báo → Thông báo bằng giọng nói (Announce Notifications) để Siri đọc cuốc khi đeo AirPods hoặc dùng CarPlay.
+            {Platform.OS === 'android'
+              ? 'Mẹo: vào Cài đặt → Ứng dụng → MT BắtCuốc → Pin, chọn “Không hạn chế” để máy không chặn thông báo khi tắt màn hình (Xiaomi, Oppo, Vivo, Samsung hay chặn). Bật thêm “Tự khởi động” nếu máy có mục này.'
+              : 'Mẹo: bật Cài đặt → Thông báo → Thông báo bằng giọng nói (Announce Notifications) để Siri đọc cuốc khi đeo AirPods hoặc dùng CarPlay.'}
           </Muted>
         </Card>
 

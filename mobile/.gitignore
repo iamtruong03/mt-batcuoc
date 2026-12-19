@@ -39,3 +39,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Khóa tài khoản dịch vụ Firebase/Google (bí mật, chỉ tải lên EAS). google-services.json thì commit được.
+*firebase-adminsdk*.json
+*service-account*.json

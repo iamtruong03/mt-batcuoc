@@ -57,29 +57,50 @@ function chunk(type, data) {
   return Buffer.concat([len, td, crc]);
 }
 
-function png(size, background) {
+/**
+ * background: màu nền [r,g,b], hoặc null = nền trong suốt (ảnh RGBA).
+ * frame: phần của khung ảnh mà khung 64×64 của logo chiếm (1 = cả ảnh; nhỏ hơn = thu logo vào giữa).
+ * mono: vẽ mọi nét màu trắng (biểu tượng đơn sắc / biểu tượng thông báo Android).
+ */
+function png(size, background, { frame = 1, mono = false } = {}) {
   const SS = 4; // khử răng cưa: 4×4 mẫu mỗi điểm ảnh
-  const scale = 64 / size;
-  const raw = Buffer.alloc(size * (size * 3 + 1));
+  const alpha = background === null;
+  const ch = alpha ? 4 : 3;
+  const scale = 64 / (size * frame);
+  const offset = (size * (1 - frame)) / 2;
+  const raw = Buffer.alloc(size * (size * ch + 1));
   for (let py = 0; py < size; py++) {
-    const row = py * (size * 3 + 1);
+    const row = py * (size * ch + 1);
     raw[row] = 0;
     for (let px = 0; px < size; px++) {
-      let r = 0, g = 0, b = 0;
+      let r = 0, g = 0, b = 0, a = 0;
       for (let sy = 0; sy < SS; sy++) {
         for (let sx = 0; sx < SS; sx++) {
-          const c = colorAt((px + (sx + 0.5) / SS) * scale, (py + (sy + 0.5) / SS) * scale, background);
-          r += c[0]; g += c[1]; b += c[2];
+          const x = (px - offset + (sx + 0.5) / SS) * scale;
+          const y = (py - offset + (sy + 0.5) / SS) * scale;
+          let c = colorAt(x, y, null);
+          if (c && mono) c = WHITE;
+          if (c) {
+            r += c[0]; g += c[1]; b += c[2]; a += 1;
+          } else if (!alpha) {
+            r += background[0]; g += background[1]; b += background[2]; a += 1;
+          }
         }
       }
-      const n = SS * SS, o = row + 1 + px * 3;
-      raw[o] = Math.round(r / n); raw[o + 1] = Math.round(g / n); raw[o + 2] = Math.round(b / n);
+      const n = SS * SS, o = row + 1 + px * ch;
+      if (alpha) {
+        // màu không nhân trước với độ trong suốt
+        raw[o] = a ? Math.round(r / a) : 0; raw[o + 1] = a ? Math.round(g / a) : 0; raw[o + 2] = a ? Math.round(b / a) : 0;
+        raw[o + 3] = Math.round((255 * a) / n);
+      } else {
+        raw[o] = Math.round(r / n); raw[o + 1] = Math.round(g / n); raw[o + 2] = Math.round(b / n);
+      }
     }
   }
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(size, 0);
   ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8; ihdr[9] = 2; // 8 bit, RGB (biểu tượng iOS không được có nền trong suốt)
+  ihdr[8] = 8; ihdr[9] = alpha ? 6 : 2; // 8 bit, RGBA hoặc RGB (biểu tượng iOS không được có nền trong suốt)
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr),
@@ -120,5 +141,11 @@ function chimeWav() {
 fs.writeFileSync(path.join(ASSETS, 'icon.png'), png(1024, GREEN));
 fs.writeFileSync(path.join(ASSETS, 'splash-icon.png'), png(512, GREEN));
 fs.writeFileSync(path.join(ASSETS, 'favicon.png'), png(48, GREEN));
+// Android: biểu tượng thích ứng = lớp trước trong suốt + màu nền xanh (app.json). Máy cắt hình theo
+// mặt nạ tròn/vuông bo góc, chỉ chắc chắn giữ ~66% ở giữa, nên thu logo vào trong vùng đó.
+fs.writeFileSync(path.join(ASSETS, 'android-icon-foreground.png'), png(1024, null, { frame: 0.6 }));
+fs.writeFileSync(path.join(ASSETS, 'android-icon-monochrome.png'), png(1024, null, { frame: 0.6, mono: true }));
+// Biểu tượng nhỏ trên thanh trạng thái khi có thông báo: phải trắng trên nền trong suốt.
+fs.writeFileSync(path.join(ASSETS, 'notification-icon.png'), png(96, null, { frame: 0.95, mono: true }));
 fs.writeFileSync(path.join(ASSETS, 'chime.wav'), chimeWav());
-console.log('Đã tạo icon.png, splash-icon.png, favicon.png, chime.wav trong', ASSETS);
+console.log('Đã tạo biểu tượng iOS/Android, biểu tượng thông báo và chime.wav trong', ASSETS);

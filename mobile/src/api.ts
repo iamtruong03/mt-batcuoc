@@ -1,5 +1,5 @@
 // Kết nối tới máy chủ MT BắtCuốc (thư mục webapp). App đăng nhập bằng mã phiên (token),
-// lưu trong Keychain của iPhone, và gửi kèm mỗi yêu cầu.
+// lưu trong kho bảo mật của máy (Keychain iOS / Keystore Android), và gửi kèm mỗi yêu cầu.
 
 import * as SecureStore from 'expo-secure-store';
 
