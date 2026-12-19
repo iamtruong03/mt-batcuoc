@@ -69,6 +69,8 @@ export class Tenant {
     );
     /** @type {{endpoint: string, keys: {p256dh: string, auth: string}}[]} */
     this.pushSubs = this.read('push.json', []);
+    /** Mã nhận thông báo của app điện thoại (dịch vụ đẩy Expo), dạng "ExponentPushToken[...]". */
+    this.expoTokens = this.read('expo.json', []);
     this.tg = { token: '', chatId: null, botName: '', ...this.read('telegram.json', {}) };
 
     this.status = { state: 'logged_out', qr: null, account: null, message: '' };
@@ -474,7 +476,68 @@ export class Tenant {
   }
 
   /** Đẩy tới mọi trình duyệt người dùng đã đăng ký; trả về số lượt gửi thành công. */
+  expoAdd(token) {
+    this.expoTokens = [...this.expoTokens.filter((t) => t !== token), token].slice(-MAX_PUSH_SUBS);
+    this.write('expo.json', this.expoTokens);
+  }
+
+  expoRemove(token) {
+    const before = this.expoTokens.length;
+    this.expoTokens = this.expoTokens.filter((t) => t !== token);
+    if (this.expoTokens.length !== before) this.write('expo.json', this.expoTokens);
+  }
+
+  /** Gửi tới app điện thoại qua dịch vụ đẩy của Expo; trả về số thiết bị được nhận. */
+  async expoSend(data) {
+    if (!this.expoTokens.length) return 0;
+    const tokens = [...this.expoTokens];
+    const messages = tokens.map((to) => ({
+      to,
+      title: data.title,
+      body: data.body,
+      data: { id: data.id, pending: !!data.pending },
+      sound: 'chime.wav',
+      priority: 'high',
+      ttl: 120,
+      ...(data.pending ? { categoryId: 'ride' } : {}),
+    }));
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const res = await fetch('https://exp.host/--/api/v2/push/send', {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify(messages),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok || !Array.isArray(body.data)) throw new Error(`Expo trả về lỗi ${res.status}`);
+        let ok = 0;
+        body.data.forEach((ticket, i) => {
+          if (ticket.status === 'ok') ok++;
+          else if (ticket.details?.error === 'DeviceNotRegistered') this.expoRemove(tokens[i]); // app đã gỡ hoặc tắt thông báo
+          else this.log('Thông báo app:', ticket.message || ticket.details?.error);
+        });
+        return ok;
+      } catch (e) {
+        if (attempt >= 3) {
+          this.log('Thông báo app:', errText(e));
+          return 0;
+        }
+      }
+    }
+  }
+
+  /** Gửi tới mọi trình duyệt và app điện thoại của người dùng; trả về tổng số thiết bị được nhận. */
   async pushSend(data) {
+    const [web, app] = await Promise.all([this.webPushSend(data), this.expoSend(data)]);
+    return web + app;
+  }
+
+  pushCount() {
+    return this.pushSubs.length + this.expoTokens.length;
+  }
+
+  async webPushSend(data) {
     if (!this.pushSubs.length) return 0;
     const payload = JSON.stringify(data);
     const results = await Promise.allSettled(this.pushSubs.map((sub) => this.pushOne(sub, payload)));

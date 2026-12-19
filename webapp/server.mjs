@@ -136,10 +136,27 @@ function parseCookies(header = '') {
   );
 }
 
-/** @returns {{user: User, hash: string} | null} */
-function authOf(req) {
+const WS_PROTOCOL = 'mtbatcuoc';
+
+/**
+ * Mã phiên của yêu cầu: app điện thoại gửi "Authorization: Bearer <mã>" (HTTP) hoặc
+ * subprotocol "mtbatcuoc, <mã>" (WebSocket); trình duyệt dùng cookie sid.
+ * @returns {{token: string, viaCookie: boolean} | null}
+ */
+function tokenOf(req) {
+  const bearer = /^Bearer ([\w-]{20,})$/.exec(req.headers.authorization || '');
+  if (bearer) return { token: bearer[1], viaCookie: false };
+  const protos = String(req.headers['sec-websocket-protocol'] || '').split(',').map((p) => p.trim());
+  if (protos[0] === WS_PROTOCOL && /^[\w-]{20,}$/.test(protos[1] || '')) return { token: protos[1], viaCookie: false };
   const sid = parseCookies(req.headers.cookie).sid;
-  if (!sid) return null;
+  return sid ? { token: sid, viaCookie: true } : null;
+}
+
+/** @returns {{user: User, hash: string, viaCookie: boolean} | null} */
+function authOf(req) {
+  const t = tokenOf(req);
+  if (!t) return null;
+  const sid = t.token;
   const hash = tokenHash(sid);
   const s = sessions.get(hash);
   if (!s) return null;
@@ -149,7 +166,7 @@ function authOf(req) {
     saveSessionsSoon();
     return null;
   }
-  return { user, hash };
+  return { user, hash, viaCookie: t.viaCookie };
 }
 
 // ---------------------------------------------------------------- TENANT (phần bắt cuốc của từng người dùng)
@@ -245,6 +262,14 @@ app.post('/api/login', (req, res) => {
   attempts.delete(req.ip);
   if (!isActive(user)) return res.status(403).json({ error: inactiveReason(user) });
 
+  // App điện thoại: trả mã phiên trong JSON (app tự lưu vào Keychain), không dùng cookie.
+  if (req.body?.client === 'app') {
+    const token = crypto.randomBytes(32).toString('base64url');
+    sessions.set(tokenHash(token), { userId: user.id, exp: now + REMEMBER_MS });
+    saveSessionsSoon();
+    return res.json({ ok: true, token, me: publicUser(user) });
+  }
+
   // "Ghi nhớ đăng nhập": cookie lưu lâu dài trên thiết bị. Không chọn thì cookie mất khi đóng trình duyệt.
   const remember = req.body?.remember === true;
   const ttl = remember ? REMEMBER_MS : SESSION_MS;
@@ -259,11 +284,14 @@ app.post('/api/login', (req, res) => {
 });
 
 app.post('/api/logout', (req, res) => {
-  const sid = parseCookies(req.headers.cookie).sid;
-  if (sid) {
-    sessions.delete(tokenHash(sid));
+  const t = tokenOf(req);
+  if (t) {
+    sessions.delete(tokenHash(t.token));
     saveSessionsSoon();
   }
+  // App gửi kèm mã thông báo để thiết bị không còn nhận cuốc của tài khoản này.
+  const expoToken = req.body?.expoToken;
+  if (t && typeof expoToken === 'string') for (const tn of tenants.values()) tn.expoRemove(expoToken);
   res.clearCookie('sid', { path: '/' });
   res.json({ ok: true });
 });
@@ -368,14 +396,25 @@ app.post('/api/push/subscribe', (req, res) => {
   res.json({ ok: true });
 });
 
+app.post('/api/push/expo', (req, res) => {
+  const token = req.body?.token;
+  if (typeof token !== 'string' || !/^Expo(nent)?PushToken\[[\w-]{10,100}\]$/.test(token)) {
+    return res.status(400).json({ error: 'Mã thông báo của app không hợp lệ.' });
+  }
+  // Một điện thoại chỉ nhận thông báo của một tài khoản.
+  for (const t of tenants.values()) if (t !== req.tenant) t.expoRemove(token);
+  req.tenant.expoAdd(token);
+  res.json({ ok: true });
+});
+
 app.post('/api/push/unsubscribe', (req, res) => {
   if (typeof req.body?.endpoint === 'string') req.tenant.pushRemove(req.body.endpoint);
   res.json({ ok: true });
 });
 
 app.post('/api/push/test', async (req, res) => {
-  if (!req.tenant.pushSubs.length) return res.status(409).json({ error: 'Chưa có trình duyệt nào bật thông báo đẩy.' });
-  const total = req.tenant.pushSubs.length;
+  if (!req.tenant.pushCount()) return res.status(409).json({ error: 'Chưa có thiết bị nào bật thông báo đẩy.' });
+  const total = req.tenant.pushCount();
   const sent = await req.tenant.pushSend({ id: 'test', title: 'MT BắtCuốc', body: 'Tin thử: thông báo đẩy đang hoạt động.' });
   if (!sent) return res.status(502).json({ error: 'Không gửi được tới thiết bị nào. Hãy tắt rồi bật lại công tắc Thông báo đẩy trên thiết bị này.' });
   res.json({ ok: true, sent, total });
@@ -527,7 +566,11 @@ app.use(express.static(path.join(ROOT, 'public')));
 app.use((req, res) => (req.method === 'GET' ? res.redirect('/') : res.status(404).json({ error: 'Không tìm thấy.' })));
 
 // ---------------------------------------------------------------- WEBSOCKET
-const wss = new WebSocketServer({ noServer: true });
+// App điện thoại gửi mã phiên qua subprotocol; máy chủ phải chọn lại đúng tên subprotocol.
+const wss = new WebSocketServer({
+  noServer: true,
+  handleProtocols: (protocols) => (protocols.has(WS_PROTOCOL) ? WS_PROTOCOL : false),
+});
 const server = http.createServer(app);
 
 server.on('upgrade', (req, socket, head) => {
@@ -537,7 +580,9 @@ server.on('upgrade', (req, socket, head) => {
   try {
     sameOrigin = !origin || new URL(origin).host === req.headers.host;
   } catch { /* origin không hợp lệ */ }
-  const auth = req.url === '/ws' && sameOrigin ? authOf(req) : null;
+  let auth = req.url === '/ws' ? authOf(req) : null;
+  // Đăng nhập bằng cookie thì phải mở từ chính trang này (chống trang lạ mượn cookie).
+  if (auth?.viaCookie && !sameOrigin) auth = null;
   if (!auth) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
