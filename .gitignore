@@ -4,3 +4,8 @@ local.properties
 *.iml
 .idea/
 .kotlin/
+
+# Tài liệu kinh doanh nội bộ (chỉ giữ trên máy)
+docs/
+reports/
+research_notes/
